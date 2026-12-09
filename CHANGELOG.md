@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 — 2026-12-09
 
 - **The GitHub adapter sends to the address its caller gives.** It now reads `SourceEnv.baseUrl`, judged by the same code as GitLab's. With `baseUrl` `https://github.com` or unset, the API is `https://api.github.com`; with any other address, GitHub Enterprise Server or a stand-in on this machine, it is `<baseUrl>/api/v3`, and every request is addressed to that origin; a redirect off it is followed without the token, as `fetch` strips `Authorization` on a cross-origin redirect. A repository is `<baseUrl>/<owner>/<repo>` or `<owner>/<repo>`, read as lying under `baseUrl`; a URL not under it is `not-allowed` before any request, and an `ssh` address is read only where `baseUrl` is `https://github.com` and is `invalid-input` otherwise. `parseGithubRepoUrl(input, baseUrl?)` takes an optional argument and answers as before without it. The refusal of an env with `baseUrl` is gone. Additive; no migration.
 
