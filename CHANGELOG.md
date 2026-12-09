@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.0 — 2026-12-09
+
+- **The GitHub adapter sends to the address its caller gives.** It now reads `SourceEnv.baseUrl`, judged by the same code as GitLab's. With `baseUrl` `https://github.com` or unset, the API is `https://api.github.com`; with any other address, GitHub Enterprise Server or a stand-in on this machine, it is `<baseUrl>/api/v3`, and every request is addressed to that origin; a redirect off it is followed without the token, as `fetch` strips `Authorization` on a cross-origin redirect. A repository is `<baseUrl>/<owner>/<repo>` or `<owner>/<repo>`, read as lying under `baseUrl`; a URL not under it is `not-allowed` before any request, and an `ssh` address is read only where `baseUrl` is `https://github.com` and is `invalid-input` otherwise. `parseGithubRepoUrl(input, baseUrl?)` takes an optional argument and answers as before without it. The refusal of an env with `baseUrl` is gone. Additive; no migration.
+
 ## 0.14.0 — 2026-12-09
 
 - **A GitLab project can be named by its numeric id.** A project URL whose project part is one segment of digits with no leading zero (`https://gitlab.com/278964`) names the project with that id, with `baseUrl` set or not, and every request for it goes to `/projects/<id>/…`; `parseGitlabProjectUrl`'s `projectPath` then holds the digits, and a fork in `openPullRequest`'s `head` may be named by id too. A project part with a `/` is a path as before, and one segment that is not an id is `invalid-input` before any request. What a project URL may be is under "Canonical usage — GitLab" in the README. Additive; no migration.

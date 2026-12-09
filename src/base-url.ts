@@ -1,4 +1,4 @@
-// Judges a caller's `baseUrl`. Internal: the package does not export it.
+// Judges a caller's `baseUrl` for the GitLab and GitHub adapters. Internal: the package does not export it.
 import { SourceApiError } from './index.js';
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
@@ -46,4 +46,20 @@ export function parseBaseUrl(baseUrl: string): URL | undefined {
   }
   if (u.pathname.length > 1) u.pathname = u.pathname.replace(/\/+$/, '') || '/';
   return u;
+}
+
+/** `base`'s path (`''` for a root address); `parseBaseUrl` has already dropped
+ * any trailing `/`. */
+export function basePath(base: URL): string {
+  return base.pathname === '/' ? '' : base.pathname;
+}
+
+/** The rule for "under `baseUrl`": same scheme, host and port, and a path equal
+ * to the base's or continuing below it at a `/`. Gives the path below the base,
+ * or undefined when `u` is not under it. */
+export function underBase(u: URL, base: URL): string | undefined {
+  if (u.protocol !== base.protocol || u.host !== base.host) return undefined;
+  const bp = basePath(base);
+  if (u.pathname === bp || u.pathname.startsWith(`${bp}/`)) return u.pathname.slice(bp.length);
+  return undefined;
 }

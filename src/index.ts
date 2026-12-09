@@ -28,9 +28,10 @@ export interface SourceEnv {
   forkOrg: string;
   /** The forge's own address, as copied from the browser (for example
    * `https://gitlab.example.com`, or `http://127.0.0.1:8929`), optionally with a
-   * path where the forge is served below its host. `''` is unset. GitLab reads
-   * it, GitHub refuses it (`not-allowed`), and fs and notion ignore it. The rule
-   * is in README "Canonical usage — GitLab". */
+   * path where the forge is served below its host. `''` is unset. GitLab and
+   * GitHub read it, and fs and notion ignore it. The address rule is in README
+   * "Canonical usage — GitLab"; what GitHub does with it is in "Canonical usage
+   * — GitHub". */
   baseUrl?: string;
 }
 
