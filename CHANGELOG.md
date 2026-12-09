@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.12.0] — 2026-12-09
 
 - **A GitHub or GitLab failure now says what kind it is and whether a retry may help.** `SourceApiError` gains `kind`, of the newly exported type `SourceFailureKind`, and `retryable`, fixed by the kind; its constructor takes an optional fourth argument `{ kind, cause }`. The kinds are `unreachable`, `timed-out`, `rate-limited` and `unavailable` (retryable), and `refused`, `not-found`, `rejected`, `malformed-reply`, `wrong-type`, `too-large`, `invalid-input`, `not-allowed` and `other` (not retryable); `fs` and `notion` failures are `other`. When each is given is under "Errors" in the README. `retryable` does not mean a write is safe to replay.
 
