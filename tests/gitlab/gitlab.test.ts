@@ -91,6 +91,15 @@ const env = { token: 'glpat-x', forkOrg: '' };
 const REPO = 'https://gitlab.com/group/sub/repo';
 const ID = encodeURIComponent('group/sub/repo');
 const FORK_ID = encodeURIComponent('forks/team/repo');
+// Not 1: the route table matches path prefixes, and /projects/1 would match /projects/12….
+const PROJECT_ID = '4321';
+const ID_FORMS = [
+  { label: 'the plain form', url: `https://gitlab.com/${PROJECT_ID}` },
+  { label: 'a .git suffix', url: `https://gitlab.com/${PROJECT_ID}.git` },
+  { label: 'a trailing slash', url: `https://gitlab.com/${PROJECT_ID}/` },
+  { label: 'a /-/tree/main suffix', url: `https://gitlab.com/${PROJECT_ID}/-/tree/main` },
+];
+const requested = (calls: Call[]) => calls.map((c) => `${c.method} ${new URL(c.url).pathname}`);
 
 /** What a stand-in forge saw of one request. */
 type Seen = { method: string; url: string; authorization?: string };
@@ -131,17 +140,18 @@ const TREE_PAGES = ['a.md', 'b.md', 'c.md'].map((path) => [
   { id: `id-${path}`, name: path, type: 'blob', path, mode: '100644' },
 ]);
 
-/** Answers GitLab's project, file and tree endpoints for `team/repo` served
- * below `prefix`; the file's content names the ref it was asked for, and each
- * tree page links `rel="next"` to the same server. */
-function gitlabAnswers(prefix = '', branch = 'main'): ForgeHandler {
+/** Answers GitLab's project, file and tree endpoints for the project `project`
+ * (`team/repo` URI-encoded unless given, or an id) served below `prefix`; the
+ * file's content names the ref it was asked for, and each tree page links
+ * `rel="next"` to the same server. */
+function gitlabAnswers(prefix = '', branch = 'main', project = TEAM_ID): ForgeHandler {
   return (req, res, origin) => {
     const u = new URL(req.url ?? '/', origin);
     const json = (body: unknown, headers: Record<string, string> = {}) => {
       res.writeHead(200, { 'content-type': 'application/json', ...headers });
       res.end(JSON.stringify(body));
     };
-    const api = `${prefix}/api/v4/projects/${TEAM_ID}`;
+    const api = `${prefix}/api/v4/projects/${project}`;
     if (u.pathname === api) return json({ default_branch: branch });
     if (u.pathname.startsWith(`${api}/repository/files/`)) {
       const content = Buffer.from(`from ${u.searchParams.get('ref')}`).toString('base64');
@@ -256,6 +266,229 @@ describe('parseGitlabProjectUrl', () => {
     expect(thrown(() => parseGitlabProjectUrl('https://gitlab.com/onlygroup')).message).toMatch(
       /its path has 1 segment; need <namespace>\/<project>/
     );
+  });
+});
+
+describe('gitlab adapter — a project named by its numeric id', () => {
+  it.each(ID_FORMS)(
+    'readFile requests /projects/<id>/repository/files for $label',
+    async ({ url }) => {
+      const calls = stubFetch([
+        [`GET /projects/${PROJECT_ID}/`, () => [200, { content: '', blob_id: 'b' }]],
+      ]);
+      await gitlab.readFile(env, url, 'a.md', 'main');
+      expect(requested(calls)).toEqual([
+        `GET /api/v4/projects/${PROJECT_ID}/repository/files/a.md`,
+      ]);
+    }
+  );
+
+  it.each(ID_FORMS)(
+    'getRepoTree requests /projects/<id>/repository/tree for $label',
+    async ({ url }) => {
+      const calls = stubFetch([[`GET /projects/${PROJECT_ID}/`, () => [200, []]]]);
+      await gitlab.getRepoTree(env, url, 'main');
+      expect(requested(calls)).toEqual([`GET /api/v4/projects/${PROJECT_ID}/repository/tree`]);
+    }
+  );
+
+  it.each(ID_FORMS)('getDefaultBranch requests /projects/<id> for $label', async ({ url }) => {
+    const calls = stubFetch([
+      [`GET /projects/${PROJECT_ID}`, () => [200, { default_branch: 'main' }]],
+    ]);
+    await gitlab.getDefaultBranch(env, url);
+    expect(requested(calls)).toEqual([`GET /api/v4/projects/${PROJECT_ID}`]);
+  });
+
+  it('requests 123/456 URI-encoded as a path, not as an id', async () => {
+    const urls = stubRecording();
+    await gitlab.readFile(env, 'https://gitlab.com/123/456', 'a.md', 'main');
+    expect(new URL(urls[0]).pathname).toMatch(
+      /^\/api\/v4\/projects\/123%2F456\/repository\/files\//
+    );
+  });
+
+  it.each([
+    { label: '0', segment: '0' },
+    { label: '007, with leading zeros', segment: '007' },
+    { label: '12a, with a letter', segment: '12a' },
+    { label: '-1, negative', segment: '-1' },
+    { label: 'a name, onlygroup', segment: 'onlygroup' },
+    { label: 'empty', segment: '' },
+  ])(
+    'refuses a project part that is $label as invalid-input, with no request',
+    async ({ segment }) => {
+      const calls = stubFetch([]);
+      const err = await failure(gitlab.readFile(env, `https://gitlab.com/${segment}`, 'a', 'main'));
+      expect({ kind: err.kind, requests: calls.length }).toEqual({
+        kind: 'invalid-input',
+        requests: 0,
+      });
+    }
+  );
+
+  it.each([
+    { label: '0', segment: '0' },
+    { label: '007', segment: '007' },
+    { label: '12a', segment: '12a' },
+    { label: '-1', segment: '-1' },
+    { label: 'a name', segment: 'onlygroup' },
+    { label: 'empty', segment: '' },
+  ])('names the id rule when a project part of $label is refused', ({ segment }) => {
+    expect(thrown(() => parseGitlabProjectUrl(`https://gitlab.com/${segment}`)).message).toMatch(
+      /positive integer with no leading zero/
+    );
+  });
+
+  it('returns the open merge request on a 409 from a fork named by its id', async () => {
+    stubFetch([
+      [
+        `GET /projects/${ID}/merge_requests`,
+        () => [
+          200,
+          [
+            { web_url: 'https://gitlab.com/mr/other', source_project_id: 7 },
+            { web_url: 'https://gitlab.com/mr/ours', source_project_id: 77 },
+          ],
+        ],
+      ],
+      ['GET /projects/77', () => [200, { id: 77 }]],
+      [`GET /projects/${ID}`, () => [200, { id: 42 }]],
+      ['POST /projects/77/merge_requests', () => [409, { message: ['exists'] }]],
+    ]);
+    await expect(gitlab.openPullRequest(env, REPO, '77:feat', 'main', 'T', 'B')).resolves.toBe(
+      'https://gitlab.com/mr/ours'
+    );
+  });
+
+  function stubForkFrom(forkedFrom: number): void {
+    stubFetch([
+      [`POST /projects/${PROJECT_ID}/fork`, () => [409, {}]],
+      [
+        `GET /projects/${FORK_ID}`,
+        () => [
+          200,
+          {
+            id: 9,
+            path: 'repo',
+            web_url: 'https://gitlab.com/forks/team/repo',
+            forked_from_project: { id: forkedFrom },
+          },
+        ],
+      ],
+      ['GET /projects/1/forks', () => [200, []]],
+      [`GET /projects/${PROJECT_ID}`, () => [200, { id: 1, path: 'repo' }]],
+    ]);
+  }
+
+  it('adopts, for an upstream named by its id, a fork forked from that upstream', async () => {
+    stubForkFrom(1);
+    const forked = gitlab.ensureFork(
+      { ...env, forkOrg: 'forks/team' },
+      `https://gitlab.com/${PROJECT_ID}`
+    );
+    await expect(forked).resolves.toBe('https://gitlab.com/forks/team/repo');
+  });
+
+  it('refuses with the 409 a fork of another project, for an upstream by its id', async () => {
+    stubForkFrom(2);
+    const forked = gitlab.ensureFork(
+      { ...env, forkOrg: 'forks/team' },
+      `https://gitlab.com/${PROJECT_ID}`
+    );
+    await expect(forked).rejects.toThrow(/409/);
+  });
+
+  it('opens a merge request from a fork named by its id on /projects/<id>/merge_requests', async () => {
+    const calls = stubFetch([
+      [`GET /projects/${ID}`, () => [200, { id: 42 }]],
+      [
+        'POST /projects/77/merge_requests',
+        () => [201, { web_url: 'https://gitlab.com/group/sub/repo/-/merge_requests/5' }],
+      ],
+    ]);
+    await gitlab.openPullRequest(env, REPO, '77:feat', 'main', 'T', 'B');
+    expect(requested(calls)).toContain('POST /api/v4/projects/77/merge_requests');
+  });
+
+  it.each([
+    { label: '0', segment: '0' },
+    { label: '007', segment: '007' },
+    { label: '12a', segment: '12a' },
+  ])(
+    'refuses a project part that is $label under a baseUrl as invalid-input, with no request',
+    async ({ segment }) => {
+      const calls = stubFetch([]);
+      const err = await failure(
+        gitlab.readFile(
+          forgeEnv('https://forge.example.org/gl'),
+          `https://forge.example.org/gl/${segment}`,
+          'a',
+          'main'
+        )
+      );
+      expect({ kind: err.kind, requests: calls.length }).toEqual({
+        kind: 'invalid-input',
+        requests: 0,
+      });
+    }
+  );
+
+  const PROJECT_URL = `https://gitlab.com/${PROJECT_ID}`;
+  it.each([
+    { fn: 'listFiles', call: () => gitlab.listFiles(env, PROJECT_URL, '', 'main') },
+    { fn: 'isFresh', call: () => gitlab.isFresh(env, PROJECT_URL, 'a', 'v1', 'main') },
+    { fn: 'writeFile', call: () => gitlab.writeFile(env, PROJECT_URL, 'a', 'x', 'feat', 'm') },
+    {
+      fn: 'commitFiles',
+      call: () => gitlab.commitFiles(env, PROJECT_URL, 'feat', [{ path: 'a', content: 'x' }], 'm'),
+    },
+    { fn: 'ensureBranch', call: () => gitlab.ensureBranch(env, PROJECT_URL, 'feat') },
+    {
+      fn: 'openPullRequest',
+      call: () => gitlab.openPullRequest(env, PROJECT_URL, 'feat', 'main', 'T', 'B'),
+    },
+  ])('$fn requests a project named by its id under /projects/<id>/', async ({ call }) => {
+    const calls = stubFetch([]);
+    await (async () => call())().catch(() => undefined);
+    expect(new URL(calls[0].url).pathname).toMatch(
+      new RegExp(`^/api/v4/projects/${PROJECT_ID}(/|$)`)
+    );
+  });
+});
+
+describe('parseGitlabProjectUrl, a project by id or by path', () => {
+  it.each([
+    {
+      label: 'an id, without baseUrl',
+      base: undefined,
+      url: 'https://gitlab.com/4321',
+      apiBase: 'https://gitlab.com/api/v4',
+      projectPath: '4321',
+    },
+    {
+      label: 'an id, under a baseUrl with a path',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/4321',
+      apiBase: 'https://forge.example.org/gl/api/v4',
+      projectPath: '4321',
+    },
+    {
+      label: 'a path, without baseUrl',
+      base: undefined,
+      url: 'https://gitlab.com/t/r',
+      apiBase: 'https://gitlab.com/api/v4',
+      projectPath: 't/r',
+    },
+    {
+      label: 'a path of digit segments, under a baseUrl',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/123/456',
+      apiBase: 'https://forge.example.org/gl/api/v4',
+      projectPath: '123/456',
+    },
+  ])('gives projectPath $projectPath for $label', ({ base, url, apiBase, projectPath }) => {
+    expect(parseGitlabProjectUrl(url, base)).toEqual({ apiBase, projectPath });
   });
 });
 
@@ -739,6 +972,12 @@ describe('gitlab adapter — baseUrl, against a stand-in forge', () => {
   it('reads a file from the forge at baseUrl, by a project URL under it', async () => {
     const forge = await startForge(gitlabAnswers());
     const got = await gitlab.readFile(forgeEnv(forge.baseUrl), projectAt(forge), 'a.md');
+    expect(got).toEqual({ kind: 'found', content: 'from main', sha: 'blob1' });
+  });
+
+  it('reads a file by project id 1 from the forge at baseUrl on 127.0.0.1', async () => {
+    const forge = await startForge(gitlabAnswers('', 'main', '1'));
+    const got = await gitlab.readFile(forgeEnv(forge.baseUrl), `${forge.baseUrl}/1`, 'a.md');
     expect(got).toEqual({ kind: 'found', content: 'from main', sha: 'blob1' });
   });
 

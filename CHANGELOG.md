@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A GitLab project can be named by its numeric id.** A project URL whose project part is one segment of digits with no leading zero (`https://gitlab.com/278964`) names the project with that id, with `baseUrl` set or not, and every request for it goes to `/projects/<id>/…`; `parseGitlabProjectUrl`'s `projectPath` then holds the digits, and a fork in `openPullRequest`'s `head` may be named by id too. A project part with a `/` is a path as before, and one segment that is not an id is `invalid-input` before any request. What a project URL may be is under "Canonical usage — GitLab" in the README. Additive; no migration.
+
 ## 0.13.0 — 2026-12-09
 
 - **The GitLab adapter sends to the address its caller gives, and accepts `http` where that address is this machine.** `SourceEnv` gains an optional `baseUrl`, the forge's own address (`https` on any host, or `http` to `localhost`, `127.0.0.1` or `[::1]`). With it set, the adapter sends only to `baseUrl`'s origin, with the API base `<baseUrl>/api/v4`, serves only project URLs under it, and does not read `GITLAB_HOSTS`; a forge on this machine where nothing listens is `unreachable`. The GitHub adapter refuses an env with `baseUrl` (`not-allowed`); `fs` and `notion` ignore it. `isGitlabUrl(url, env?)` and `parseGitlabProjectUrl(input, baseUrl?)` take an optional argument and answer as before without it. A GitLab refusal's message no longer repeats the project URL, and a project URL that does not parse keeps no `cause`, since the platform's error would carry the URL. The rule is under "Canonical usage — GitLab" in the README. Additive; no migration.

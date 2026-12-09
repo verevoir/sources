@@ -100,7 +100,7 @@ function underBase(u: URL, base: URL): string | undefined {
 /** True where the adapter, given `env`, may send to `url`: with `env.baseUrl`
  * set, an URL under it; otherwise an https URL on gitlab.com or a host in
  * `GITLAB_HOSTS`. It does not judge whether `url` names a project: `baseUrl`
- * itself, or a one-segment path under it, is true here and refused by the
+ * itself, or a one-segment path under it that is not a project id, is true here and refused by the
  * adapter as `invalid-input`. Throws the `SourceApiError` the adapter would throw for a
  * `baseUrl` it refuses, rather than answering false. */
 export function isGitlabUrl(url: string, env?: Pick<SourceEnv, 'baseUrl'>): boolean {
@@ -114,13 +114,15 @@ export function isGitlabUrl(url: string, env?: Pick<SourceEnv, 'baseUrl'>): bool
   }
 }
 
-/** Parses a GitLab project URL into its API base and full project path.
+/** Parses a GitLab project URL into its API base and the project as the API
+ * names it: `projectPath` is the path `<namespace>/<project>`, or the digits of
+ * a numeric project id (`https://gitlab.com/278964`).
  * Accepts nested groups (`https://gitlab.com/group/sub/project`), a `.git`
  * suffix, a trailing slash, and a `/-/…` UI suffix (`/-/tree/main`). Legacy UI
  * paths without the `/-/` separator are indistinguishable from nested groups
  * and are not stripped — pass the project URL itself. Throws `SourceApiError`
- * of kind `invalid-input` for a string that is not a URL or names no
- * `<namespace>/<project>`.
+ * of kind `invalid-input` for a string that is not a URL, or whose project part
+ * is neither a path with a `/` nor one segment that is a numeric id.
  *
  * Without `baseUrl` the API base is `<origin>/api/v4` and the host is not
  * checked: see `isGitlabUrl`. With `baseUrl` (judged by `parseBaseUrl`, whose
@@ -148,18 +150,25 @@ export function parseGitlabProjectUrl(
   return { apiBase: `${u.protocol}//${host}/api/v4`, projectPath: projectPathOf(u.pathname) };
 }
 
-/** `<namespace>/<project>` from a URL path: `.git`, a trailing `/` and a `/-/…`
- * suffix stripped. The message gives the segment count, not the input. */
+/** GitLab's ids are positive integers with no leading zero; every project has a
+ * namespace, so one segment is never a path. */
+const PROJECT_ID = /^[1-9][0-9]*$/;
+
+/** The project as the API names it, from a URL path with `.git`, a trailing `/`
+ * and a `/-/…` suffix stripped: the path `<namespace>/<project>` when the part
+ * holds a `/` (whatever its segments hold), or the digits of a one-segment
+ * numeric id. The message gives the segment count, not the input. */
 function projectPathOf(path: string): string {
   const projectPath = path
     .split('/-/')[0]
     .replace(/\.git$/, '')
     .replace(/^\/+|\/+$/g, '');
   if (!projectPath.includes('/')) {
+    if (PROJECT_ID.test(projectPath)) return projectPath;
     const segments = projectPath ? projectPath.split('/').length : 0;
     throw new SourceApiError(
       `Cannot parse GitLab project URL: its path has ${segments} segment${segments === 1 ? '' : 's'}; ` +
-        'need <namespace>/<project>',
+        'need <namespace>/<project>, or a project id: a positive integer with no leading zero',
       undefined,
       undefined,
       { kind: 'invalid-input' }
@@ -731,7 +740,7 @@ export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<s
 }
 
 /** Open a merge request against `targetUrl`. `head` is `<branch>` for a
- * same-project MR, or `<fork project path>:<branch>` when the branch lives on a
+ * same-project MR, or `<fork project path or id>:<branch>` when the branch lives on a
  * fork on the same instance (git refnames cannot contain `:`, so the last `:`
  * splits it). If an open MR already exists from that source project + branch
  * into `base`, its URL is returned instead. Returns the MR's web URL. A create
