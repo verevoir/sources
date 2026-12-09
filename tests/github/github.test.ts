@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { SourceApiError, type SourceEnv } from '../../src/index.js';
 import {
   getDefaultBranch,
@@ -62,54 +64,402 @@ beforeEach(() => {
   calls = [];
 });
 
-afterEach(() => {
+afterEach(async () => {
   globalThis.fetch = originalFetch;
+  const open = servers;
+  servers = [];
+  await Promise.all(
+    open.map(
+      (s) =>
+        new Promise<void>((resolve) => {
+          s.closeAllConnections();
+          s.close(() => resolve());
+        })
+    )
+  );
 });
 
-describe('github adapter — a baseUrl in the env', () => {
-  const withBase: SourceEnv = { ...env, baseUrl: 'https://gitlab.example.com' };
-  const repo = 'https://github.com/foo/bar';
-  const rejection = (p: Promise<unknown>) =>
-    p.then(
-      () => 'resolved',
-      (e: unknown) => ({ kind: (e as SourceApiError).kind, requests: calls.length })
+interface Recorded {
+  owner: string;
+  path: string;
+  authorization: string | undefined;
+}
+
+let servers: Server[] = [];
+
+/** Starts a server on 127.0.0.1. One that is `tracked` is closed after the test
+ * that started it; the run-wide stand-in is not, and is stopped by its owner. */
+async function listen(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  tracked: boolean
+) {
+  const server = createServer(handler);
+  if (tracked) servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const stop = () =>
+    new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  return { baseUrl: `http://127.0.0.1:${port}`, host: `127.0.0.1:${port}`, stop };
+}
+
+/** A stand-in GitHub for any owner of the repository `repo`: it answers 200 with
+ * the JSON a route holds (a string is sent as is), keyed by the path below
+ * /api/v3/repos/<owner>/repo/, 404 for anything else, and records each request. */
+function githubHandler(routes: Record<string, unknown>, requests: Recorded[]) {
+  return (req: IncomingMessage, res: ServerResponse) => {
+    const path = req.url ?? '';
+    const m = /^\/api\/v3\/repos\/([^/]+)\/repo\/(.*)$/.exec(path);
+    requests.push({ owner: m?.[1] ?? '', path, authorization: req.headers.authorization });
+    const hit = m ? routes[m[2]] : undefined;
+    if (hit === undefined) {
+      res.writeHead(404).end();
+      return;
+    }
+    res
+      .writeHead(200, { 'content-type': 'application/json' })
+      .end(typeof hit === 'string' ? hit : JSON.stringify(hit));
+  };
+}
+
+/** What a call settles to: the kind it failed with and the requests made so far. */
+const outcome = (p: Promise<unknown>) =>
+  p.then(
+    () => ({ kind: 'resolved', requests: calls.length }),
+    (e: unknown) => ({ kind: (e as SourceApiError).kind, requests: calls.length })
+  );
+
+describe('github adapter — baseUrl, against a stand-in GitHub', () => {
+  const FILE = {
+    type: 'file',
+    content: Buffer.from('from the stand-in\n', 'utf8').toString('base64'),
+    sha: 'file-sha',
+  };
+  const routes = {
+    'contents/README.md?ref=main': FILE,
+    'contents/broken.md?ref=main': '<html>',
+    'branches/main': { commit: { commit: { tree: { sha: 'tree1' } } } },
+    'git/trees/tree1?recursive=1': {
+      tree: [
+        { path: 'src', type: 'tree', sha: 't1' },
+        { path: 'src/a.ts', type: 'blob', size: 3, sha: 'b1' },
+        { path: 'README.md', type: 'blob', size: 5, sha: 'b2' },
+      ],
+      truncated: false,
+    },
+  };
+  // One stand-in for the run; each test names its own owner and reads only the
+  // requests that carry it.
+  const seen: Recorded[] = [];
+  let shared: Awaited<ReturnType<typeof listen>>;
+  let ownerCount = 0;
+  const nextOwner = () => `team-${++ownerCount}`;
+  const requestsOf = (owner: string) => seen.filter((r) => r.owner === owner);
+  const rows = [
+    { label: 'its full URL', full: true },
+    { label: 'the owner/repo shorthand', full: false },
+  ];
+  const named = (base: string, owner: string, full: boolean) =>
+    full ? `${base}/${owner}/repo` : `${owner}/repo`;
+
+  beforeAll(async () => {
+    shared = await listen(githubHandler(routes, seen), false);
+  });
+
+  afterAll(async () => {
+    await shared.stop();
+  });
+
+  it.each(rows)('reads the file content from the stand-in by $label', async ({ full }) => {
+    const result = await readFile(
+      { ...env, baseUrl: shared.baseUrl },
+      named(shared.baseUrl, nextOwner(), full),
+      'README.md',
+      'main'
     );
-
-  it.each<[string, () => Promise<unknown>]>([
-    ['getDefaultBranch', () => getDefaultBranch(withBase, repo)],
-    ['readFile', () => readFile(withBase, repo, 'a.md')],
-    ['listFiles', () => listFiles(withBase, repo, 'docs')],
-    ['getRepoTree', () => getRepoTree(withBase, repo, 'main')],
-    ['isFresh', () => isFresh(withBase, repo, 'a.md', 'sha')],
-    ['ensureBranch', () => ensureBranch(withBase, repo, 'work')],
-    ['writeFile', () => writeFile(withBase, repo, 'a.md', 'x', 'work', 'msg')],
-    ['ensureFork', () => ensureFork(withBase, repo)],
-    ['openPullRequest', () => openPullRequest(withBase, repo, 'work', 'main', 't', 'b')],
-    ['commitFiles', () => commitFiles(withBase, repo, 'work', [{ path: 'a', content: '' }], 'm')],
-  ])('%s refuses as not-allowed, before any request, when env has a baseUrl', async (_n, run) => {
-    scriptFetch([]);
-    expect(await rejection(run())).toEqual({ kind: 'not-allowed', requests: 0 });
+    expect(result).toEqual({ kind: 'found', content: 'from the stand-in\n', sha: 'file-sha' });
   });
 
-  it('names the remedy in its baseUrl refusal: unset it', async () => {
-    scriptFetch([]);
-    const err = await readFile(withBase, repo, 'a.md').catch((e: unknown) => e as SourceApiError);
-    expect(err.message).toContain('unset it for GitHub');
+  it.each(rows)('lists every path of the tree from the stand-in by $label', async ({ full }) => {
+    const tree = await getRepoTree(
+      { ...env, baseUrl: shared.baseUrl },
+      named(shared.baseUrl, nextOwner(), full),
+      'main'
+    );
+    expect(tree.entries.map((e) => e.path)).toEqual(['src', 'src/a.ts', 'README.md']);
   });
 
-  it('reports an unparseable repo URL as invalid-input before refusing baseUrl', async () => {
+  it('sends every request of a tree read to its path under /api/v3', async () => {
+    const owner = nextOwner();
+    await getRepoTree({ ...env, baseUrl: shared.baseUrl }, `${owner}/repo`, 'main');
+    expect(requestsOf(owner).map((r) => r.path)).toEqual([
+      `/api/v3/repos/${owner}/repo/branches/main`,
+      `/api/v3/repos/${owner}/repo/git/trees/tree1?recursive=1`,
+    ]);
+  });
+
+  it.each([
+    {
+      label: 'readFile by full URL',
+      count: 1,
+      run: (e: SourceEnv, r: string) => readFile(e, r, 'README.md', 'main'),
+      full: true,
+    },
+    {
+      label: 'readFile by shorthand',
+      count: 1,
+      run: (e: SourceEnv, r: string) => readFile(e, r, 'README.md', 'main'),
+      full: false,
+    },
+    {
+      label: 'getRepoTree by full URL',
+      count: 2,
+      run: (e: SourceEnv, r: string) => getRepoTree(e, r, 'main'),
+      full: true,
+    },
+    {
+      label: 'getRepoTree by shorthand',
+      count: 2,
+      run: (e: SourceEnv, r: string) => getRepoTree(e, r, 'main'),
+      full: false,
+    },
+  ])('sends the token on every request of $label', async ({ count, run, full }) => {
+    const owner = nextOwner();
+    await run({ ...env, baseUrl: shared.baseUrl }, named(shared.baseUrl, owner, full));
+    expect(requestsOf(owner).map((r) => r.authorization)).toEqual(
+      Array(count).fill('Bearer test-token')
+    );
+  });
+
+  it('gives unreachable and retryable for a baseUrl on this machine where nothing listens', async () => {
+    const closed = await listen(githubHandler({}, []), true);
+    await closed.stop();
+    const err = await readFile(
+      { ...env, baseUrl: closed.baseUrl },
+      `${nextOwner()}/repo`,
+      'README.md',
+      'main'
+    ).catch((e: unknown) => e as SourceApiError);
+    expect({ kind: err.kind, retryable: err.retryable }).toEqual({
+      kind: 'unreachable',
+      retryable: true,
+    });
+  });
+
+  it("names the API's host, not api.github.com, when a reply is not JSON", async () => {
+    const err = await readFile(
+      { ...env, baseUrl: shared.baseUrl },
+      `${nextOwner()}/repo`,
+      'broken.md',
+      'main'
+    ).catch((e: unknown) => e as SourceApiError);
+    expect(err.message).toContain(`check no proxy is answering for ${shared.host}`);
+  });
+
+  it('does not carry the token through a redirect off the API’s origin', async () => {
+    const targetSeen: Recorded[] = [];
+    const target = await listen(githubHandler(routes, targetSeen), true);
+    const forge = await listen((req, res) => {
+      res.writeHead(302, { location: `${target.baseUrl}${req.url}` }).end();
+    }, true);
+    await readFile(
+      { ...env, baseUrl: forge.baseUrl },
+      `${nextOwner()}/repo`,
+      'README.md',
+      'main'
+    ).catch(() => undefined);
+    expect(targetSeen.map((r) => r.authorization)).toEqual([undefined]);
+  });
+});
+
+describe('github adapter — the API base for a baseUrl', () => {
+  it.each([
+    { label: 'unset', baseUrl: undefined, api: 'https://api.github.com' },
+    { label: 'empty', baseUrl: '', api: 'https://api.github.com' },
+    {
+      label: 'https://github.com',
+      baseUrl: 'https://github.com',
+      api: 'https://api.github.com',
+    },
+    {
+      label: 'https://github.com with a trailing slash',
+      baseUrl: 'https://github.com/',
+      api: 'https://api.github.com',
+    },
+    {
+      label: 'an Enterprise Server address',
+      baseUrl: 'https://ghe.example.com',
+      api: 'https://ghe.example.com/api/v3',
+    },
+    {
+      label: 'an address with a path',
+      baseUrl: 'https://ghe.example.com/git',
+      api: 'https://ghe.example.com/git/api/v3',
+    },
+    {
+      label: 'github.com with a path',
+      baseUrl: 'https://github.com/gh',
+      api: 'https://github.com/gh/api/v3',
+    },
+    {
+      label: 'www.github.com',
+      baseUrl: 'https://www.github.com',
+      api: 'https://www.github.com/api/v3',
+    },
+  ])('sends to $api when baseUrl is $label', async ({ baseUrl, api }) => {
+    scriptFetch([{ status: 200, body: { default_branch: 'trunk' } }]);
+    await getDefaultBranch({ ...env, baseUrl }, 'foo/bar');
+    expect(calls.map((c) => c.url)).toEqual([`${api}/repos/foo/bar`]);
+  });
+});
+
+describe('github adapter — baseUrl, judged before any request', () => {
+  const GHE = 'https://ghe.example.com/git';
+  const withBase = (baseUrl: string): SourceEnv => ({ ...env, baseUrl });
+
+  it.each([
+    { label: 'on another host', url: 'https://other.example.org/git/t/r', base: GHE },
+    { label: 'on another port', url: 'https://ghe.example.com:8443/git/t/r', base: GHE },
+    { label: 'on another scheme', url: 'http://ghe.example.com/git/t/r', base: GHE },
+    { label: 'outside baseUrl’s path', url: 'https://ghe.example.com/other/t/r', base: GHE },
+    {
+      label: 'sharing only a prefix of baseUrl’s path',
+      url: 'https://ghe.example.com/gitx/t/r',
+      base: GHE,
+    },
+    { label: 'on github.com with baseUrl elsewhere', url: 'https://github.com/t/r', base: GHE },
+    {
+      label: 'on http with baseUrl https://github.com',
+      url: 'http://github.com/t/r',
+      base: 'https://github.com',
+    },
+    {
+      label: 'as an ssh:// URL with baseUrl https://github.com',
+      url: 'ssh://git@github.com/t/r',
+      base: 'https://github.com',
+    },
+  ])(
+    'refuses as not-allowed, before any request, a repository URL $label',
+    async ({ url, base }) => {
+      scriptFetch([]);
+      expect(await outcome(readFile(withBase(base), url, 'a', 'main'))).toEqual({
+        kind: 'not-allowed',
+        requests: 0,
+      });
+    }
+  );
+
+  it('reads an ssh address on github.com when baseUrl is https://github.com', async () => {
+    scriptFetch([{ status: 200, body: { default_branch: 'trunk' } }]);
+    await getDefaultBranch(withBase('https://github.com'), 'git@github.com:foo/bar');
+    expect(calls.map((c) => c.url)).toEqual(['https://api.github.com/repos/foo/bar']);
+  });
+
+  it.each([
+    { label: 'an Enterprise address', base: GHE, ssh: 'git@ghe.example.com:t/r' },
+    {
+      label: 'an Enterprise address, naming github.com',
+      base: GHE,
+      ssh: 'git@github.com:t/r',
+    },
+    {
+      label: 'github.com with a path',
+      base: 'https://github.com/gh',
+      ssh: 'git@github.com:t/r',
+    },
+  ])(
+    'refuses an ssh address as invalid-input, with no request, when baseUrl is $label',
+    async ({ base, ssh }) => {
+      scriptFetch([]);
+      expect(await outcome(readFile(withBase(base), ssh, 'a', 'main'))).toEqual({
+        kind: 'invalid-input',
+        requests: 0,
+      });
+    }
+  );
+
+  it.each([
+    { label: 'does not parse', base: 'forge.example.org' },
+    { label: 'has a user part', base: 'https://user:pw@forge.example.org' },
+    { label: 'has a password only', base: 'https://:pw@forge.example.org' },
+    { label: 'has a query', base: 'https://forge.example.org?x=1' },
+    { label: 'has a bare ?', base: 'https://forge.example.org/gl?' },
+    { label: 'has a fragment', base: 'https://forge.example.org#a' },
+  ])('refuses a baseUrl that $label as invalid-input, before any request', async ({ base }) => {
     scriptFetch([]);
-    expect(await rejection(readFile(withBase, 'not a repo', 'a.md'))).toEqual({
+    expect(await outcome(readFile(withBase(base), 'foo/bar', 'a', 'main'))).toEqual({
       kind: 'invalid-input',
       requests: 0,
     });
   });
 
-  it('treats an empty baseUrl as unset and sends to api.github.com', async () => {
-    scriptFetch([{ status: 200, body: { default_branch: 'trunk' } }]);
-    await getDefaultBranch({ ...env, baseUrl: '' }, repo);
-    expect(calls.map((c) => c.url)).toEqual(['https://api.github.com/repos/foo/bar']);
+  it.each([
+    { label: 'is ftp:', base: 'ftp://forge.example.org' },
+    { label: 'is file:', base: 'file:///srv/git' },
+    { label: 'is http to example.com', base: 'http://example.com' },
+    { label: 'is http to localhost.example', base: 'http://localhost.example' },
+    { label: 'is http to 127.0.0.2', base: 'http://127.0.0.2' },
+  ])('refuses a baseUrl that $label as not-allowed, before any request', async ({ base }) => {
+    scriptFetch([]);
+    expect(await outcome(readFile(withBase(base), 'foo/bar', 'a', 'main'))).toEqual({
+      kind: 'not-allowed',
+      requests: 0,
+    });
   });
+
+  it.each<{ label: string; kind: string; run: () => Promise<unknown> }>([
+    {
+      label: 'empty files with an ftp baseUrl',
+      kind: 'invalid-input',
+      run: () => commitFiles(withBase('ftp://h.example'), 'o/r', 'main', [], 'm'),
+    },
+    {
+      label: 'an ftp baseUrl with a URL that does not parse',
+      kind: 'not-allowed',
+      run: () => readFile(withBase('ftp://h.example'), 'not a url at all', 'a'),
+    },
+  ])('checks in order with baseUrl set: $label gives $kind, with no request', async (row) => {
+    scriptFetch([]);
+    expect(await outcome(row.run())).toEqual({ kind: row.kind, requests: 0 });
+  });
+
+  it('refuses a URL that does not parse under a valid baseUrl as invalid-input, with no request', async () => {
+    scriptFetch([]);
+    expect(await outcome(readFile(withBase(GHE), 'not a url at all', 'a'))).toEqual({
+      kind: 'invalid-input',
+      requests: 0,
+    });
+  });
+
+  it.each([
+    { fn: 'getDefaultBranch', run: (e: SourceEnv, u: string) => getDefaultBranch(e, u) },
+    { fn: 'readFile', run: (e: SourceEnv, u: string) => readFile(e, u, 'a', 'main') },
+    { fn: 'listFiles', run: (e: SourceEnv, u: string) => listFiles(e, u, 'a', 'main') },
+    { fn: 'getRepoTree', run: (e: SourceEnv, u: string) => getRepoTree(e, u, 'main') },
+    { fn: 'isFresh', run: (e: SourceEnv, u: string) => isFresh(e, u, 'a', 'v', 'main') },
+    { fn: 'ensureBranch', run: (e: SourceEnv, u: string) => ensureBranch(e, u, 'b') },
+    { fn: 'writeFile', run: (e: SourceEnv, u: string) => writeFile(e, u, 'a', 'c', 'b', 'm') },
+    { fn: 'ensureFork', run: (e: SourceEnv, u: string) => ensureFork(e, u) },
+    {
+      fn: 'openPullRequest',
+      run: (e: SourceEnv, u: string) => openPullRequest(e, u, 'h', 'main', 't', 'b'),
+    },
+    {
+      fn: 'commitFiles',
+      run: (e: SourceEnv, u: string) => commitFiles(e, u, 'b', [{ path: 'a', content: 'c' }], 'm'),
+    },
+  ])(
+    'refuses as not-allowed, before any request, a repository not under baseUrl given to $fn',
+    async ({ run }) => {
+      scriptFetch([]);
+      expect(await outcome(run(withBase(GHE), 'https://github.com/t/r'))).toEqual({
+        kind: 'not-allowed',
+        requests: 0,
+      });
+    }
+  );
 });
 
 describe('parseGithubRepoUrl', () => {
@@ -130,6 +480,118 @@ describe('parseGithubRepoUrl', () => {
   });
   it('returns null for nonsense', () => {
     expect(parseGithubRepoUrl('not a url at all')).toBeNull();
+  });
+
+  const GHE = 'https://ghe.example.com';
+  const TR = { owner: 't', repo: 'r' };
+
+  it.each([
+    { label: 'a full URL', input: `${GHE}/t/r`, base: GHE, expected: TR },
+    { label: 'a full URL with .git', input: `${GHE}/t/r.git`, base: GHE, expected: TR },
+    { label: 'a full URL with a trailing /', input: `${GHE}/t/r/`, base: GHE, expected: TR },
+    {
+      label: 'a full URL under a base with a trailing /',
+      input: `${GHE}/t/r`,
+      base: `${GHE}/`,
+      expected: TR,
+    },
+    { label: 'the shorthand', input: 't/r', base: GHE, expected: TR },
+    {
+      label: 'a full URL under a base with a path',
+      input: `${GHE}/git/t/r`,
+      base: `${GHE}/git`,
+      expected: TR,
+    },
+    {
+      label: 'an ssh address with the github.com base',
+      input: 'git@github.com:t/r',
+      base: 'https://github.com',
+      expected: TR,
+    },
+    {
+      label: 'a full URL under the http stand-in',
+      input: 'http://127.0.0.1:8080/t/r',
+      base: 'http://127.0.0.1:8080',
+      expected: TR,
+    },
+  ])('reads $label as owner t, repo r given a baseUrl', ({ input, base }) => {
+    expect(parseGithubRepoUrl(input, base)).toEqual(TR);
+  });
+
+  it('treats an empty baseUrl as unset, reading a github.com URL', () => {
+    expect(parseGithubRepoUrl('https://github.com/t/r', '')).toEqual(TR);
+  });
+
+  it.each([
+    { label: 'one segment under the base', input: `${GHE}/t`, base: GHE },
+    { label: 'a UI path below the repository', input: `${GHE}/t/r/tree/main`, base: GHE },
+    {
+      label: 'a UI path below the repository under the github.com base',
+      input: 'https://github.com/t/r/tree/main',
+      base: 'https://github.com',
+    },
+    { label: 'text that is no repository', input: 'not a url at all', base: GHE },
+  ])('names no repository for $label given a baseUrl', ({ input, base }) => {
+    expect(parseGithubRepoUrl(input, base)).toBeNull();
+  });
+
+  it.each([
+    { label: 'the unset path', input: 'https://github.com/t/r.git/', base: undefined },
+    { label: 'a full URL under a ghe baseUrl', input: `${GHE}/t/r.git/`, base: GHE },
+    {
+      label: 'a full URL under the github.com baseUrl',
+      input: 'https://github.com/t/r.git/',
+      base: 'https://github.com',
+    },
+    { label: 'the shorthand under a baseUrl', input: 't/r.git/', base: GHE },
+    {
+      label: 'an ssh address under the github.com baseUrl',
+      input: 'git@github.com:t/r.git/',
+      base: 'https://github.com',
+    },
+  ])('keeps .git in the repo name when a / follows it: $label', ({ input, base }) => {
+    expect(parseGithubRepoUrl(input, base)).toEqual({ owner: 't', repo: 'r.git' });
+  });
+
+  it('throws not-allowed for a URL not under baseUrl', () => {
+    expect(() => parseGithubRepoUrl('https://other.example.org/t/r', GHE)).toThrow(
+      expect.objectContaining({ kind: 'not-allowed' })
+    );
+  });
+
+  it('throws invalid-input for an ssh address under a baseUrl other than github.com', () => {
+    expect(() => parseGithubRepoUrl('git@ghe.example.com:t/r', GHE)).toThrow(
+      expect.objectContaining({ kind: 'invalid-input' })
+    );
+  });
+
+  it.each([
+    { label: 'a user part', base: 'https://u:p@ghe.example.com', kind: 'invalid-input' },
+    { label: 'an ftp scheme', base: 'ftp://ghe.example.com', kind: 'not-allowed' },
+  ])('throws $kind for a baseUrl with $label, as parseBaseUrl does', ({ base, kind }) => {
+    expect(() => parseGithubRepoUrl('t/r', base)).toThrow(expect.objectContaining({ kind }));
+  });
+
+  it.each([
+    {
+      label: 'a URL not under baseUrl',
+      input: 'https://other.example.org/t/r',
+      remedy: /use a repository URL under baseUrl, or set baseUrl to the GitHub it is on/,
+    },
+    {
+      label: 'an ssh address under another baseUrl',
+      input: 'git@ghe.example.com:t/r',
+      remedy: /give <baseUrl>\/<owner>\/<repo> or <owner>\/<repo>/,
+    },
+  ])('names the remedy when it refuses $label', ({ input, remedy }) => {
+    expect(() => parseGithubRepoUrl(input, GHE)).toThrow(remedy);
+  });
+
+  it('names the remedy when a URL under baseUrl names no repository', async () => {
+    scriptFetch([]);
+    await expect(
+      readFile({ ...env, baseUrl: GHE }, `${GHE}/t/r/tree/main`, 'a', 'main')
+    ).rejects.toThrow(/give <baseUrl>\/<owner>\/<repo> or <owner>\/<repo>/);
   });
 });
 

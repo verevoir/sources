@@ -69,6 +69,37 @@ const prUrl = await openPullRequest(
 );
 ```
 
+**Another GitHub: `baseUrl`.** With `env.baseUrl` unset, the adapter serves
+github.com (`https://github.com/<owner>/<repo>`, `git@github.com:<owner>/<repo>`
+or `<owner>/<repo>`) and sends to `https://api.github.com`. With it set, the
+adapter addresses every request to the GitHub at that address (redirects: see
+**The API**, below). The address rule
+(what `baseUrl` may be, and what is refused) is the `env.baseUrl` bullet under
+[Canonical usage — GitLab](#canonical-usage--gitlab); both adapters judge it with
+the same code, before any request.
+
+- **The API.** `https://github.com` has its API on another host, so the API is
+  `https://api.github.com`. Any other address is taken as a GitHub Enterprise
+  Server, which serves its REST API under `/api/v3` of its own address, so the API
+  is `<baseUrl>/api/v3` (with `baseUrl` `https://ghe.example.com/git`, it is
+  `https://ghe.example.com/git/api/v3`). Every request is addressed to that API's
+  origin; a redirect off it is followed without the token, as `fetch` strips
+  `Authorization` on a cross-origin redirect.
+- **The repository.** `<baseUrl>/<owner>/<repo>` (a `.git` or a trailing `/`
+  allowed, each alone: `…/r.git/` keeps `.git` in the repository's name), or
+  `<owner>/<repo>`, which means "on the GitHub I was given". A URL
+  not under `baseUrl` (another scheme, host, port, or path) is `not-allowed`, and
+  one under it that names no repository is `invalid-input`, both before any request.
+  With `baseUrl` `https://github.com` the reading is narrower than with `baseUrl`
+  unset: `http://github.com/…` and a UI path below a repository (`/tree/main`)
+  are refused, where unset they are read.
+- **`ssh` addresses.** `git@github.com:<owner>/<repo>` is read only when `baseUrl`
+  is `https://github.com`. It names no scheme or port, so it cannot be matched to
+  any other address and is `invalid-input` there. An `ssh://` URL is read as a
+  URL, so under `https://github.com` it is not under `baseUrl` and is `not-allowed`.
+- **No time-out.** A GitHub request with no answer waits; a host where nothing
+  listens refuses at once and is `unreachable`.
+
 ## Canonical usage — GitLab
 
 Same contract. `repoUrl` is a project URL naming the project by its path
@@ -143,10 +174,9 @@ redirect.
   `gitlab.*` pattern would hand the token to `gitlab.com.evil.io`. The API base
   is the project URL's own origin.
 
-The GitHub adapter does not read an address from its caller: given an env with
-`baseUrl` set, every GitHub function refuses `not-allowed` before any request,
-since ignoring it would send a token meant for another forge to
-`api.github.com`. The `fs` and `notion` adapters ignore `baseUrl`.
+The GitHub adapter reads `baseUrl` too, by the same rule; what it does with it is
+under [Canonical usage — GitHub](#canonical-usage--github). The `fs` and `notion`
+adapters ignore `baseUrl`.
 
 **GitLab specifics.** `isFresh` is a `HEAD` reading `X-Gitlab-Blob-Id` (no
 content download). `ensureFork` adopts an existing fork only if GitLab records
@@ -278,29 +308,30 @@ blob sha, untouched.
 Adapter failures are `SourceApiError`. Decide on `kind` (a `SourceFailureKind`)
 and `retryable`, never on `message`. `retryable` is fixed by the kind.
 
-| `kind`            | Retry may help | GitLab gives it when                                                                                                                              | GitHub gives it when                                            |
-| ----------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `unreachable`     | yes            | no answer came (refused connection, unresolved name, reset), or the reply broke off                                                               | the same                                                        |
-| `timed-out`       | yes            | a request passed the adapter's time limit, or a fork import was not finished within its wait                                                      | never: it has no time-out of its own                            |
-| `rate-limited`    | yes            | a 429 remains after the adapter's own retries                                                                                                     | a 429, or a 403 with `x-ratelimit-remaining: 0` / `retry-after` |
-| `unavailable`     | yes            | a 5xx                                                                                                                                             | a 5xx                                                           |
-| `refused`         | no             | a 401 or 403                                                                                                                                      | a 401, or a 403 that is not `rate-limited`                      |
-| `not-found`       | no             | a 404, or an empty listing of a directory below the root                                                                                          | a 404                                                           |
-| `rejected`        | no             | any other status that is not 2xx, or a fork import reported failed                                                                                | any other status that is not 2xx                                |
-| `malformed-reply` | no             | a 2xx body that is not JSON, is `null`, lacks a needed field or list; a pagination link that is not a URL or leaves the origin                    | a 2xx body that is not JSON, is `null` or lacks a needed field  |
-| `wrong-type`      | no             | never                                                                                                                                             | a directory or non-file read as a file, a file listed           |
-| `too-large`       | no             | a directory listing passed its page cap or time budget (list a narrower prefix)                                                                   | never                                                           |
-| `invalid-input`   | no             | a project URL that does not parse or names no project, an empty `files`, or a `baseUrl` that does not parse or has a user part, query or fragment | a repo URL that does not parse, or an empty `files`             |
-| `not-allowed`     | no             | a project URL off the rule under [Canonical usage — GitLab](#canonical-usage--gitlab), or a `baseUrl` that is not `https` / loopback `http`       | `env.baseUrl` set                                               |
-| `other`           | no             | never                                                                                                                                             | never                                                           |
+| `kind`            | Retry may help | GitLab gives it when                                                                                                                              | GitHub gives it when                                                                                                                                                                                                  |
+| ----------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unreachable`     | yes            | no answer came (refused connection, unresolved name, reset), or the reply broke off                                                               | the same                                                                                                                                                                                                              |
+| `timed-out`       | yes            | a request passed the adapter's time limit, or a fork import was not finished within its wait                                                      | never: it has no time-out of its own                                                                                                                                                                                  |
+| `rate-limited`    | yes            | a 429 remains after the adapter's own retries                                                                                                     | a 429, or a 403 with `x-ratelimit-remaining: 0` / `retry-after`                                                                                                                                                       |
+| `unavailable`     | yes            | a 5xx                                                                                                                                             | a 5xx                                                                                                                                                                                                                 |
+| `refused`         | no             | a 401 or 403                                                                                                                                      | a 401, or a 403 that is not `rate-limited`                                                                                                                                                                            |
+| `not-found`       | no             | a 404, or an empty listing of a directory below the root                                                                                          | a 404                                                                                                                                                                                                                 |
+| `rejected`        | no             | any other status that is not 2xx, or a fork import reported failed                                                                                | any other status that is not 2xx                                                                                                                                                                                      |
+| `malformed-reply` | no             | a 2xx body that is not JSON, is `null`, lacks a needed field or list; a pagination link that is not a URL or leaves the origin                    | a 2xx body that is not JSON, is `null` or lacks a needed field                                                                                                                                                        |
+| `wrong-type`      | no             | never                                                                                                                                             | a directory or non-file read as a file, a file listed                                                                                                                                                                 |
+| `too-large`       | no             | a directory listing passed its page cap or time budget (list a narrower prefix)                                                                   | never                                                                                                                                                                                                                 |
+| `invalid-input`   | no             | a project URL that does not parse or names no project, an empty `files`, or a `baseUrl` that does not parse or has a user part, query or fragment | a repo URL that does not parse or names no repository, an empty `files`, an `ssh` address under a `baseUrl` other than `https://github.com`, or a `baseUrl` that does not parse or has a user part, query or fragment |
+| `not-allowed`     | no             | a project URL off the rule under [Canonical usage — GitLab](#canonical-usage--gitlab), or a `baseUrl` that is not `https` / loopback `http`       | a repo URL not under `baseUrl`, or a `baseUrl` that is not `https` / loopback `http`                                                                                                                                  |
+| `other`           | no             | never                                                                                                                                             | never                                                                                                                                                                                                                 |
 
 Failures of the `fs` and `notion` adapters are `other`, as is any
 `SourceApiError` built without a kind.
 
 When one call has several things wrong, an empty `files` is reported first, then
 the URL (GitLab: the `baseUrl` if set, then a project URL that does not parse,
-then not allowed, then names no project; GitHub: a URL that does not parse, then
-`env.baseUrl`), then whatever the request meets.
+then not allowed, then names no project; GitHub: the `baseUrl` if set, then the
+URL, which is one fault of: not parsing, not under `baseUrl`, an `ssh` address under
+another `baseUrl`, or naming no repository), then whatever the request meets.
 
 **What else the error carries.** These are for a log, not for a decision, and
 `detail` and `cause` are untrusted text.

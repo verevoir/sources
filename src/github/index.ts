@@ -10,9 +10,15 @@
 // contents read+write, workflows (if touching .github/workflows/*),
 // pull-requests write. Read-only callers can skip the write permissions.
 //
-// A `baseUrl` in the env is refused (`not-allowed`) rather than ignored:
-// ignoring it would send the token to api.github.com when the caller meant
-// another forge.
+// Hosts, with `env.baseUrl` unset: github.com URLs, an ssh address on
+// github.com and `<owner>/<repo>`, all sent to api.github.com.
+//
+// With `env.baseUrl` set (README "Another GitHub: `baseUrl`" has the rest):
+// github.com serves its API on another host, so its API is api.github.com; an
+// ssh address names no scheme or port, so it is read only for github.com. The
+// token goes wherever `baseUrl` points. Every request is addressed to the API's
+// origin; a redirect off it is followed without the token, as fetch strips
+// `Authorization` on a cross-origin redirect.
 //
 // What this is NOT: a general-purpose Octokit replacement. Functions
 // here cover the SourceAdapter shape (read, list, tree, write, branch,
@@ -30,6 +36,7 @@ import {
   type TreeEntry,
 } from '../index.js';
 import { classifyFileContent } from '../binary.js';
+import { parseBaseUrl, basePath, underBase } from '../base-url.js';
 
 const GH_API = 'https://api.github.com';
 const GH_API_VERSION = '2022-11-28';
@@ -39,15 +46,47 @@ interface RepoCoords {
   repo: string;
 }
 
-/** Parses a GitHub repo identifier into owner + repo. Accepts:
+/** True for the one address whose API is on another host, and whose ssh
+ * address is read. */
+function isGithubDotCom(base: URL): boolean {
+  return base.origin === 'https://github.com' && basePath(base) === '';
+}
+
+/** The API base for a judged `baseUrl` (undefined: unset). github.com serves its
+ * API on another host; GitHub Enterprise Server, and a stand-in for it, serve
+ * it under `/api/v3` of their own address. */
+function apiBaseFor(base: URL | undefined): string {
+  if (!base || isGithubDotCom(base)) return GH_API;
+  return `${base.origin}${basePath(base)}/api/v3`;
+}
+
+const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+const SCP_SSH = /^[^@\s/]+@[^:\s/]+:/;
+const SSH_GITHUB = /^git@github\.com:([^/]+)\/([^/]+)$/i;
+
+/** `.git` is removed before a trailing `/`, in every reading of an address, with
+ * `baseUrl` and without, so a `baseUrl` never changes which repository an input
+ * names. */
+function stripSuffixes(s: string): string {
+  return s.replace(/\.git$/, '').replace(/\/$/, '');
+}
+
+/** Parses a GitHub repo identifier into owner + repo, or null when nothing
+ * names a repository. Without `baseUrl` it accepts:
  * - `https://github.com/<owner>/<repo>` (with or without `.git` / trailing slash)
  * - `git@github.com:<owner>/<repo>`
- * - `<owner>/<repo>` shorthand. */
-export function parseGithubRepoUrl(input: string): RepoCoords | null {
-  const trimmed = input
-    .trim()
-    .replace(/\.git$/, '')
-    .replace(/\/$/, '');
+ * - `<owner>/<repo>` shorthand.
+ *
+ * With `baseUrl` (judged by `parseBaseUrl`, whose refusals it throws) it accepts
+ * `<baseUrl>/<owner>/<repo>` (with or without `.git` / trailing slash) and
+ * `<owner>/<repo>`, read as lying under `baseUrl`; an ssh address only where
+ * `baseUrl` is `https://github.com`. It then also throws `SourceApiError`:
+ * `not-allowed` for a URL not under `baseUrl`, `invalid-input` for an ssh address
+ * under any other `baseUrl`. */
+export function parseGithubRepoUrl(input: string, baseUrl?: string): RepoCoords | null {
+  const base = baseUrl ? parseBaseUrl(baseUrl) : undefined;
+  if (base) return parseUnderBase(input.trim(), base);
+  const trimmed = stripSuffixes(input.trim());
   const httpsMatch = trimmed.match(/^https?:\/\/github\.com\/([^/?#]+)\/([^/?#]+)/i);
   if (httpsMatch) {
     return { owner: httpsMatch[1], repo: httpsMatch[2] };
@@ -63,12 +102,53 @@ export function parseGithubRepoUrl(input: string): RepoCoords | null {
   return null;
 }
 
-function coords(url: string): RepoCoords {
-  const c = parseGithubRepoUrl(url);
+/** The reading of `input` under a judged `baseUrl`. The ssh test comes before the
+ * shorthand: `git@h:o/r` would otherwise read as owner `git@h:o`. */
+function parseUnderBase(input: string, base: URL): RepoCoords | null {
+  if (SCHEME.test(input)) {
+    let u: URL;
+    try {
+      u = new URL(input);
+    } catch {
+      // A URL that does not parse names no repository: null lets `coords`
+      // report it as invalid-input like any other unreadable input.
+      return null;
+    }
+    const rest = underBase(u, base);
+    if (rest === undefined) {
+      throw new SourceApiError(
+        'repository URL is not under baseUrl — use a repository URL under baseUrl, or set baseUrl to the GitHub it is on',
+        undefined,
+        undefined,
+        { kind: 'not-allowed' }
+      );
+    }
+    const m = stripSuffixes(rest).match(/^\/([^/]+)\/([^/]+)$/);
+    return m ? { owner: m[1], repo: m[2] } : null;
+  }
+  if (SCP_SSH.test(input)) {
+    if (!isGithubDotCom(base)) {
+      throw new SourceApiError(
+        'an ssh address is read only when baseUrl is https://github.com — give <baseUrl>/<owner>/<repo> or <owner>/<repo>',
+        undefined,
+        undefined,
+        { kind: 'invalid-input' }
+      );
+    }
+    const ssh = stripSuffixes(input).match(SSH_GITHUB);
+    return ssh ? { owner: ssh[1], repo: ssh[2] } : null;
+  }
+  const plain = stripSuffixes(input).match(/^([^/\s]+)\/([^/\s]+)$/);
+  return plain ? { owner: plain[1], repo: plain[2] } : null;
+}
+
+function coords(url: string, baseUrl?: string): RepoCoords {
+  const c = parseGithubRepoUrl(url, baseUrl);
   if (!c) {
-    throw new SourceApiError(`Cannot parse GitHub repo URL: ${url}`, undefined, undefined, {
-      kind: 'invalid-input',
-    });
+    const message = baseUrl
+      ? 'repository URL names no repository under baseUrl — give <baseUrl>/<owner>/<repo> or <owner>/<repo>'
+      : `Cannot parse GitHub repo URL: ${url}`;
+    throw new SourceApiError(message, undefined, undefined, { kind: 'invalid-input' });
   }
   return c;
 }
@@ -114,14 +194,7 @@ async function ghCall<T>(
   body?: Record<string, unknown>,
   shown: string = path
 ): Promise<T> {
-  if (env.baseUrl) {
-    throw new SourceApiError(
-      'baseUrl is set; the GitHub adapter sends only to api.github.com — unset it for GitHub',
-      undefined,
-      undefined,
-      { kind: 'not-allowed' }
-    );
-  }
+  const api = apiBaseFor(env.baseUrl ? parseBaseUrl(env.baseUrl) : undefined);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.token}`,
     Accept: 'application/vnd.github+json',
@@ -130,7 +203,7 @@ async function ghCall<T>(
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
-    res = await fetch(`${GH_API}${path}`, {
+    res = await fetch(`${api}${path}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -153,7 +226,7 @@ async function ghCall<T>(
     );
   }
   if (res.status === 204) return undefined as unknown as T;
-  const notData = 'check no proxy is answering for api.github.com';
+  const notData = `check no proxy is answering for ${new URL(api).host}`;
   let data: unknown;
   try {
     data = await res.json();
@@ -174,7 +247,7 @@ async function ghCall<T>(
  * need to branch off the upstream default when the objective branch
  * doesn't exist yet, and by `openPullRequest` for the PR's base. */
 export async function getDefaultBranch(env: SourceEnv, repoUrl: string): Promise<string> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   const data = await ghCall<{ default_branch?: string }>(env, 'GET', `/repos/${owner}/${repo}`);
   return data.default_branch ?? 'main';
 }
@@ -190,7 +263,7 @@ export async function readFile(
   path: string,
   ref?: string
 ): Promise<ReadFileResult> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
   const data = await ghCall<{
     type?: string;
@@ -227,7 +300,7 @@ async function fetchContentsMeta(
   path: string,
   ref?: string
 ): Promise<{ sha?: string }> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
   const data = await ghCall<{ type?: string; sha?: string }>(
     env,
@@ -252,7 +325,7 @@ export async function listFiles(
   prefix: string,
   ref?: string
 ): Promise<DirEntry[]> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
   const data = await ghCall<unknown>(
     env,
@@ -278,7 +351,7 @@ export async function getRepoTree(
   repoUrl: string,
   ref?: string
 ): Promise<RepoTree> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   // Truthiness, not `??`: `readFile` and `listFiles` above treat an empty
   // `ref` as omitted, and callers pass `''` to mean that. `??` would keep it,
   // and ask GitHub for `/branches/` with no branch name.
@@ -346,7 +419,7 @@ export async function isFresh(
  * present; otherwise creates the branch off the repo's default
  * branch's tip. */
 export async function ensureBranch(env: SourceEnv, repoUrl: string, branch: string): Promise<void> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   try {
     await ghCall(env, 'GET', `/repos/${owner}/${repo}/git/refs/heads/${branch}`);
     return;
@@ -384,7 +457,7 @@ export async function writeFile(
   branch: string,
   commitMessage: string
 ): Promise<void> {
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
   await ensureBranch(env, repoUrl, branch);
   let priorSha: string | undefined;
   try {
@@ -405,7 +478,7 @@ export async function writeFile(
  * Idempotent — GitHub returns the existing fork's URL if one is
  * already present in `env.forkOrg`. */
 export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<string> {
-  const { owner, repo } = coords(upstreamUrl);
+  const { owner, repo } = coords(upstreamUrl, env.baseUrl);
   const data = await ghCall<{ clone_url?: string; html_url?: string }>(
     env,
     'POST',
@@ -430,7 +503,7 @@ export async function openPullRequest(
   title: string,
   body: string
 ): Promise<string> {
-  const { owner, repo } = coords(targetUrl);
+  const { owner, repo } = coords(targetUrl, env.baseUrl);
   const data = await ghCall<{ html_url?: string }>(env, 'POST', `/repos/${owner}/${repo}/pulls`, {
     title,
     body,
@@ -461,7 +534,7 @@ export async function commitFiles(
       kind: 'invalid-input',
     });
   }
-  const { owner, repo } = coords(repoUrl);
+  const { owner, repo } = coords(repoUrl, env.baseUrl);
 
   await ensureBranch(env, repoUrl, branch);
 

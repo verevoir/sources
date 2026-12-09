@@ -45,7 +45,7 @@ import {
   type TreeEntry,
   type RepoTree,
 } from '../index.js';
-import { parseBaseUrl } from '../base-url.js';
+import { parseBaseUrl, basePath, underBase } from '../base-url.js';
 
 /** Page cap for a recursive tree walk (100 entries/page). Past it the tree is
  * returned with `truncated: true`, as GitHub's tree API does at its own cap. */
@@ -78,23 +78,6 @@ function gitlabHosts(): string[] {
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
   return ['gitlab.com', 'www.gitlab.com', ...extra];
-}
-
-/** `base`'s path (`''` for a root address); `parseBaseUrl` has already dropped
- * any trailing `/`. */
-function basePath(base: URL): string {
-  return base.pathname === '/' ? '' : base.pathname;
-}
-
-/** The one rule for "under `baseUrl`", shared by `project`, `isGitlabUrl` and
- * `parseGitlabProjectUrl` so the three cannot disagree: same scheme, host and
- * port, and a path equal to the base's or continuing below it at a `/`. Gives
- * the path below the base, or undefined when `u` is not under it. */
-function underBase(u: URL, base: URL): string | undefined {
-  if (u.protocol !== base.protocol || u.host !== base.host) return undefined;
-  const bp = basePath(base);
-  if (u.pathname === bp || u.pathname.startsWith(`${bp}/`)) return u.pathname.slice(bp.length);
-  return undefined;
 }
 
 /** True where the adapter, given `env`, may send to `url`: with `env.baseUrl`
