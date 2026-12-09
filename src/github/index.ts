@@ -13,9 +13,12 @@
 // What this is NOT: a general-purpose Octokit replacement. Functions
 // here cover the SourceAdapter shape (read, list, tree, write, branch,
 // fork, PR open).
+//
+// Failures are `SourceApiError` with a `kind`; README "## Errors" lists them.
 
 import {
   SourceApiError,
+  type SourceFailureKind,
   type SourceEnv,
   type ReadFileResult,
   type DirEntry,
@@ -59,17 +62,53 @@ export function parseGithubRepoUrl(input: string): RepoCoords | null {
 function coords(url: string): RepoCoords {
   const c = parseGithubRepoUrl(url);
   if (!c) {
-    throw new SourceApiError(`Cannot parse GitHub repo URL: ${url}`);
+    throw new SourceApiError(`Cannot parse GitHub repo URL: ${url}`, undefined, undefined, {
+      kind: 'invalid-input',
+    });
   }
   return c;
 }
 
-/** Internal: one place for headers + error mapping. */
+function malformed(message: string, status?: number, cause?: unknown): SourceApiError {
+  return new SourceApiError(message, status, undefined, { kind: 'malformed-reply', cause });
+}
+
+function wrongType(message: string): SourceApiError {
+  return new SourceApiError(message, undefined, undefined, { kind: 'wrong-type' });
+}
+
+/** The platform threw: before any reply, or (with `status`) while its body was
+ * being read. The platform's text stays in `cause`. */
+function unreachable(what: string, err: unknown, status?: number): SourceApiError {
+  return new SourceApiError(
+    `${what}: no ${status ? 'complete ' : ''}answer from GitHub — check the network, then retry`,
+    status,
+    undefined,
+    { kind: 'unreachable', cause: err }
+  );
+}
+
+/** The kind of a reply that is neither 2xx nor 404. GitHub also rate-limits
+ * with a 403, told apart by its headers: read as `refused`, it would tell a
+ * caller to give up on a token that is good. */
+function ghStatusKind(res: Response): SourceFailureKind {
+  const limited403 =
+    res.status === 403 &&
+    (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after'));
+  if (res.status === 429 || limited403) return 'rate-limited';
+  if (res.status === 401 || res.status === 403) return 'refused';
+  return res.status >= 500 ? 'unavailable' : 'rejected';
+}
+
+/** Internal: one place for headers + error mapping. `shown` names the request
+ * in a failure's message: pass it when `path` holds text from a GitHub reply,
+ * which no message carries. */
 async function ghCall<T>(
   env: SourceEnv,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  shown: string = path
 ): Promise<T> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.token}`,
@@ -77,20 +116,46 @@ async function ghCall<T>(
     'X-GitHub-Api-Version': GH_API_VERSION,
   };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(`${GH_API}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${GH_API}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    throw unreachable(`${method} ${shown}`, err);
+  }
   if (res.status === 404) {
-    throw new SourceApiError('not_found', 404);
+    throw new SourceApiError('not_found', 404, undefined, { kind: 'not-found' });
   }
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    throw new SourceApiError(`${method} ${path}: ${res.status}`, res.status, detail.slice(0, 300));
+    const kind = ghStatusKind(res);
+    const wait = kind === 'rate-limited' ? ' — rate-limited; wait before trying again' : '';
+    throw new SourceApiError(
+      `${method} ${shown}: ${res.status}${wait}`,
+      res.status,
+      detail.slice(0, 300),
+      { kind }
+    );
   }
   if (res.status === 204) return undefined as unknown as T;
-  return (await res.json()) as T;
+  const notData = 'check no proxy is answering for api.github.com';
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch (err) {
+    // Only a SyntaxError says the body arrived and was not JSON.
+    if ((err as Error)?.name !== 'SyntaxError') {
+      throw unreachable(`${method} ${shown}`, err, res.status);
+    }
+    throw malformed(`${method} ${shown}: reply is not JSON — ${notData}`, res.status, err);
+  }
+  if (data === null) {
+    throw malformed(`${method} ${shown}: reply holds no data — ${notData}`, res.status);
+  }
+  return data as T;
 }
 
 /** GET /repos/{owner}/{repo} → default_branch. Used by writes that
@@ -104,8 +169,9 @@ export async function getDefaultBranch(env: SourceEnv, repoUrl: string): Promise
 
 /** GET /repos/{owner}/{repo}/contents/{path}?ref={branch}.
  * Returns the file's UTF-8 content + sha. Throws `SourceApiError`
- * with status=404 when the file or branch doesn't exist; the caller
- * can fall back (e.g. to the default branch) on that signal. */
+ * of kind `not-found` (status 404) when the file or branch doesn't exist;
+ * the caller can fall back (e.g. to the default branch) on that signal. A
+ * directory or other non-file is `wrong-type`. */
 export async function readFile(
   env: SourceEnv,
   repoUrl: string,
@@ -120,10 +186,10 @@ export async function readFile(
     sha?: string;
   }>(env, 'GET', `/repos/${owner}/${repo}/contents/${path}${query}`);
   if (Array.isArray(data)) {
-    throw new SourceApiError(`${path} is a directory, not a file`);
+    throw wrongType(`${path} is a directory, not a file`);
   }
   if (data.type !== 'file') {
-    throw new SourceApiError(`${path} is type=${data.type}, not a file`);
+    throw wrongType(`${path} is not a file`);
   }
   const bytes = Buffer.from(data.content ?? '', 'base64');
   const classified = classifyFileContent(bytes);
@@ -157,17 +223,17 @@ async function fetchContentsMeta(
     `/repos/${owner}/${repo}/contents/${path}${query}`
   );
   if (Array.isArray(data)) {
-    throw new SourceApiError(`${path} is a directory, not a file`);
+    throw wrongType(`${path} is a directory, not a file`);
   }
   if (data.type !== 'file') {
-    throw new SourceApiError(`${path} is type=${data.type}, not a file`);
+    throw wrongType(`${path} is not a file`);
   }
   return data;
 }
 
 /** GET /repos/{owner}/{repo}/contents/{prefix}?ref={branch}.
- * Returns the directory's entries. Throws when `prefix` resolves to
- * a file. */
+ * Returns the directory's entries. Throws `wrong-type` when `prefix`
+ * resolves to a file. */
 export async function listFiles(
   env: SourceEnv,
   repoUrl: string,
@@ -182,7 +248,7 @@ export async function listFiles(
     `/repos/${owner}/${repo}/contents/${prefix}${query}`
   );
   if (!Array.isArray(data)) {
-    throw new SourceApiError(`${prefix} is not a directory`);
+    throw wrongType(`${prefix} is not a directory`);
   }
   return (data as Array<Record<string, unknown>>).map((e) => ({
     name: e.name as string,
@@ -207,15 +273,27 @@ export async function getRepoTree(
   const branch = ref || (await getDefaultBranch(env, repoUrl));
   const branchData = await ghCall<{
     commit?: { commit?: { tree?: { sha?: string } } };
-  }>(env, 'GET', `/repos/${owner}/${repo}/branches/${branch}`);
+  }>(
+    env,
+    'GET',
+    `/repos/${owner}/${repo}/branches/${branch}`,
+    undefined,
+    `/repos/${owner}/${repo}/branches/${ref || '(default branch)'}`
+  );
   const treeSha = branchData.commit?.commit?.tree?.sha;
   if (!treeSha) {
-    throw new SourceApiError(`Could not resolve tree SHA for ${owner}/${repo}@${branch}`);
+    throw malformed(`Could not resolve tree SHA for ${owner}/${repo}@${ref || '(default branch)'}`);
   }
   const tree = await ghCall<{
     tree?: Array<{ path?: string; type?: string; size?: number; sha?: string }>;
     truncated?: boolean;
-  }>(env, 'GET', `/repos/${owner}/${repo}/git/trees/${treeSha}?recursive=1`);
+  }>(
+    env,
+    'GET',
+    `/repos/${owner}/${repo}/git/trees/${treeSha}?recursive=1`,
+    undefined,
+    `/repos/${owner}/${repo}/git/trees/(branch tree)`
+  );
   const entries: TreeEntry[] = [];
   for (const e of tree.tree ?? []) {
     if (!e.path || !e.sha) continue;
@@ -267,13 +345,13 @@ export async function ensureBranch(env: SourceEnv, repoUrl: string, branch: stri
   const defaultRef = await ghCall<{ object?: { sha?: string } }>(
     env,
     'GET',
-    `/repos/${owner}/${repo}/git/refs/heads/${defaultBranch}`
+    `/repos/${owner}/${repo}/git/refs/heads/${defaultBranch}`,
+    undefined,
+    `/repos/${owner}/${repo}/git/refs/heads/(default branch)`
   );
   const sha = defaultRef.object?.sha;
   if (!sha) {
-    throw new SourceApiError(
-      `Could not resolve default-branch SHA for ${owner}/${repo}@${defaultBranch}`
-    );
+    throw malformed(`Could not resolve default-branch SHA for ${owner}/${repo}`);
   }
   await ghCall(env, 'POST', `/repos/${owner}/${repo}/git/refs`, {
     ref: `refs/heads/${branch}`,
@@ -324,7 +402,7 @@ export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<s
   );
   const url = data.clone_url ?? data.html_url;
   if (!url) {
-    throw new SourceApiError(`Fork response missing clone_url/html_url for ${owner}/${repo}`);
+    throw malformed(`Fork response missing clone_url/html_url for ${owner}/${repo}`);
   }
   return url;
 }
@@ -348,7 +426,7 @@ export async function openPullRequest(
     base,
   });
   if (!data.html_url) {
-    throw new SourceApiError(`PR-create response missing html_url`);
+    throw malformed(`PR-create response missing html_url`);
   }
   return data.html_url;
 }
@@ -357,7 +435,8 @@ export async function openPullRequest(
  * branch ref is moved only after the new tree and commit are built, so a
  * failure at any step leaves the branch untouched (no partial write). This
  * is why it uses the low-level git API rather than the contents API, which
- * is one-commit-per-file. Throws on empty files or any failed API step. */
+ * is one-commit-per-file. Throws on empty files (`invalid-input`, checked
+ * before the URL) or any failed API step. */
 export async function commitFiles(
   env: SourceEnv,
   repoUrl: string,
@@ -366,7 +445,9 @@ export async function commitFiles(
   commitMessage: string
 ): Promise<void> {
   if (files.length === 0) {
-    throw new SourceApiError('commitFiles: files array must not be empty');
+    throw new SourceApiError('commitFiles: files array must not be empty', undefined, undefined, {
+      kind: 'invalid-input',
+    });
   }
   const { owner, repo } = coords(repoUrl);
 
@@ -379,19 +460,19 @@ export async function commitFiles(
   );
   const tipSha = branchRef.object?.sha;
   if (!tipSha) {
-    throw new SourceApiError(`Could not resolve branch tip SHA for ${owner}/${repo}@${branch}`);
+    throw malformed(`Could not resolve branch tip SHA for ${owner}/${repo}@${branch}`);
   }
 
   const commitData = await ghCall<{ tree?: { sha?: string } }>(
     env,
     'GET',
-    `/repos/${owner}/${repo}/git/commits/${tipSha}`
+    `/repos/${owner}/${repo}/git/commits/${tipSha}`,
+    undefined,
+    `/repos/${owner}/${repo}/git/commits/(branch tip)`
   );
   const baseTreeSha = commitData.tree?.sha;
   if (!baseTreeSha) {
-    throw new SourceApiError(
-      `Could not resolve base tree SHA from commit ${tipSha} on ${owner}/${repo}`
-    );
+    throw malformed(`Could not resolve base tree SHA from the branch tip on ${owner}/${repo}`);
   }
 
   const blobShas: string[] = [];
@@ -407,7 +488,7 @@ export async function commitFiles(
     );
     const blobSha = blobData.sha;
     if (!blobSha) {
-      throw new SourceApiError(`Could not resolve blob SHA for ${file.path} on ${owner}/${repo}`);
+      throw malformed(`Could not resolve blob SHA for ${file.path} on ${owner}/${repo}`);
     }
     blobShas.push(blobSha);
   }
@@ -428,7 +509,7 @@ export async function commitFiles(
   );
   const newTreeSha = treeData.sha;
   if (!newTreeSha) {
-    throw new SourceApiError(`Could not resolve tree SHA after creating tree on ${owner}/${repo}`);
+    throw malformed(`Could not resolve tree SHA after creating tree on ${owner}/${repo}`);
   }
 
   const newCommitData = await ghCall<{ sha?: string }>(
@@ -443,7 +524,7 @@ export async function commitFiles(
   );
   const newCommitSha = newCommitData.sha;
   if (!newCommitSha) {
-    throw new SourceApiError(`Could not resolve new commit SHA on ${owner}/${repo}`);
+    throw malformed(`Could not resolve new commit SHA on ${owner}/${repo}`);
   }
 
   await ghCall(env, 'PATCH', `/repos/${owner}/${repo}/git/refs/heads/${branch}`, {

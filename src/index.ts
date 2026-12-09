@@ -14,6 +14,8 @@
 // Read-only sources implement the read half (readFile, listFiles,
 // getRepoTree, getDefaultBranch) and skip the write half. Write-capable
 // sources implement everything.
+//
+// Adapter failures are `SourceApiError`, which carries a `kind` to decide on.
 
 /** Auth + config shared across calls to a source adapter. */
 export interface SourceEnv {
@@ -26,14 +28,56 @@ export interface SourceEnv {
   forkOrg: string;
 }
 
+/** Why a `SourceApiError` was thrown. README "## Errors" says what each
+ * member means and when each adapter gives it. */
+export type SourceFailureKind =
+  | 'unreachable'
+  | 'timed-out'
+  | 'rate-limited'
+  | 'unavailable'
+  | 'refused'
+  | 'not-found'
+  | 'rejected'
+  | 'malformed-reply'
+  | 'wrong-type'
+  | 'too-large'
+  | 'invalid-input'
+  | 'not-allowed'
+  | 'other';
+
+/** Nothing came back in time, or the forge cannot serve for now. Every other
+ * kind is an answer a retry would repeat. */
+const RETRYABLE_KINDS: ReadonlySet<SourceFailureKind> = new Set<SourceFailureKind>([
+  'unreachable',
+  'timed-out',
+  'rate-limited',
+  'unavailable',
+]);
+
+/** A source adapter's failure. Decide on `kind` and `retryable`, never on
+ * `message`. `status` (an HTTP-style status), `detail` and `cause` are for a
+ * log: `detail` and `cause` may hold forge or platform text, which is not to be
+ * trusted. README "## Errors" lists the kinds.
+ *
+ * Without `opts.kind` the kind is `other`. `opts.cause` becomes the Error's
+ * `cause`. */
 export class SourceApiError extends Error {
+  readonly kind: SourceFailureKind;
+  /** Another try may succeed; fixed by `kind`. It does not say the failed try
+   * had no effect: a write may have landed, so see README "## Errors" before
+   * replaying one. */
+  readonly retryable: boolean;
+
   constructor(
     message: string,
     public readonly status?: number,
-    public readonly detail?: string
+    public readonly detail?: string,
+    opts: { kind?: SourceFailureKind; cause?: unknown } = {}
   ) {
-    super(message);
+    super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'SourceApiError';
+    this.kind = opts.kind ?? 'other';
+    this.retryable = RETRYABLE_KINDS.has(this.kind);
   }
 }
 

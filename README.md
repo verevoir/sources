@@ -16,7 +16,7 @@ Direct in-process consumption (the usage shown below) is for: writing your own M
 
 ## Subpaths
 
-- `@verevoir/sources` — core types, the `SourceAdapter` contract, the `SourceApiError` class, and the `envFromProcessEnv` helper. No source dependency.
+- `@verevoir/sources` — core types, the `SourceAdapter` contract, the `SourceApiError` class with its `SourceFailureKind` type (see [Errors](#errors)), and the `envFromProcessEnv` helper. No source dependency.
 - `@verevoir/sources/github` — GitHub REST + Git Data adapter. Uses native `fetch`, no SDK dependency.
 - `@verevoir/sources/gitlab` — GitLab REST v4 adapter (gitlab.com and self-hosted). Native `fetch`, no SDK dependency. `openPullRequest` opens a merge request.
 - `@verevoir/sources/fs` — local filesystem adapter. `repoUrl` is a local directory path. No auth, no API. Reads/lists/walks/writes; fork + PR throw 501 (not applicable to a local filesystem).
@@ -119,8 +119,9 @@ cross-origin redirect.
 content download). `ensureFork` adopts an existing fork only if GitLab records
 it as forked from the upstream, and waits for GitLab's asynchronous fork import.
 A duplicate merge request (409) resolves to the open one from the same source
-project + branch. 429s retry per `Retry-After`; every request has a timeout;
-tree walks are bounded by pages and time and return `truncated` past either.
+project + branch. 429s retry per `Retry-After`; every request has a timeout
+(how a failure of either reaches you is under [Errors](#errors)); tree walks are
+bounded by pages and time, and `getRepoTree` returns `truncated` past either.
 
 ## Canonical usage — Local filesystem
 
@@ -151,15 +152,16 @@ await writeFile(
 
 ## Fork-pivot pattern
 
-When a `writeFile` to an upstream repo returns 403 (no write access), the caller can fork the upstream, write to the fork, and open a PR back:
+When a `writeFile` to an upstream repo is `refused` (no write access; see [Errors](#errors)), the caller can fork the upstream, write to the fork, and open a PR back:
 
 ```ts
-import { ensureFork, writeFile, openPullRequest, SourceApiError } from '@verevoir/sources/github';
+import { SourceApiError } from '@verevoir/sources';
+import { ensureFork, writeFile, openPullRequest } from '@verevoir/sources/github';
 
 try {
   await writeFile(env, upstreamUrl, path, content, branch, message);
 } catch (err) {
-  if (err instanceof SourceApiError && err.status === 403) {
+  if (err instanceof SourceApiError && err.kind === 'refused') {
     const forkUrl = await ensureFork(env, upstreamUrl);
     await writeFile(env, forkUrl, path, content, branch, message);
     await openPullRequest(env, upstreamUrl, `${env.forkOrg}:${branch}`, 'main', 'Title', 'Body');
@@ -240,7 +242,58 @@ blob sha, untouched.
 
 ## Errors
 
-`SourceApiError` is thrown on transport / API failures. `status` carries the HTTP status when present; `detail` carries the truncated response body for non-404 errors. 404 is the conventional "ref / path doesn't exist" signal — callers fall back to default-branch reads or other recovery on that status.
+Adapter failures are `SourceApiError`. Decide on `kind` (a `SourceFailureKind`)
+and `retryable`, never on `message`. `retryable` is fixed by the kind.
+
+| `kind`            | Retry may help | GitLab gives it when                                                                                                           | GitHub gives it when                                            |
+| ----------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `unreachable`     | yes            | no answer came (refused connection, unresolved name, reset), or the reply broke off                                            | the same                                                        |
+| `timed-out`       | yes            | a request passed the adapter's time limit, or a fork import was not finished within its wait                                   | never: it has no time-out of its own                            |
+| `rate-limited`    | yes            | a 429 remains after the adapter's own retries                                                                                  | a 429, or a 403 with `x-ratelimit-remaining: 0` / `retry-after` |
+| `unavailable`     | yes            | a 5xx                                                                                                                          | a 5xx                                                           |
+| `refused`         | no             | a 401 or 403                                                                                                                   | a 401, or a 403 that is not `rate-limited`                      |
+| `not-found`       | no             | a 404, or an empty listing of a directory below the root                                                                       | a 404                                                           |
+| `rejected`        | no             | any other status that is not 2xx, or a fork import reported failed                                                             | any other status that is not 2xx                                |
+| `malformed-reply` | no             | a 2xx body that is not JSON, is `null`, lacks a needed field or list; a pagination link that is not a URL or leaves the origin | a 2xx body that is not JSON, is `null` or lacks a needed field  |
+| `wrong-type`      | no             | never                                                                                                                          | a directory or non-file read as a file, a file listed           |
+| `too-large`       | no             | a directory listing passed its page cap or time budget (list a narrower prefix)                                                | never                                                           |
+| `invalid-input`   | no             | a project URL that does not parse or names no project, or an empty `files`                                                     | a repo URL that does not parse, or an empty `files`             |
+| `not-allowed`     | no             | a project URL that is not `https` or not on the host list                                                                      | never                                                           |
+| `other`           | no             | never                                                                                                                          | never                                                           |
+
+Failures of the `fs` and `notion` adapters are `other`, as is any
+`SourceApiError` built without a kind.
+
+When one call has several things wrong, an empty `files` is reported first, then
+the URL (GitLab: does not parse, then not allowed, then names no project), then
+whatever the request meets.
+
+**What else the error carries.** These are for a log, not for a decision, and
+`detail` and `cause` are untrusted text.
+
+- `status` — the HTTP status, on a status that is not 2xx, and on a 2xx whose
+  body broke off, timed out, is not JSON or is `null`. GitLab's empty listing
+  below the root has `status` 404 too.
+- `detail` — the forge's body cut to 300 characters, on a status that is not 2xx.
+  GitHub's 404 has none.
+- `cause` — the platform's own error, where it threw: no answer, a request past
+  its time, a body that broke off or is not JSON, a GitLab URL or pagination link
+  that does not parse.
+
+**`not-found`** is the "ref / path doesn't exist" signal: fall back to a
+default-branch read or other recovery on it. A GitLab request without a token
+may get it for a private project.
+
+**`rate-limited`.** Wait before trying again; GitLab has already retried, so do
+not put a tight loop on top.
+
+**Retrying a write.** `retryable` says another try may succeed, not that the
+failed one had no effect: after `unreachable`, `timed-out` or `unavailable` a
+write may have landed. These calls converge when replayed: `ensureBranch` (does
+nothing if the branch exists), GitLab's `ensureFork` (adopts the existing fork)
+and GitLab's `openPullRequest` (returns the open merge request). For any other
+write, including `commitFiles`, `writeFile` and GitHub's `openPullRequest`, read
+the branch or the pull requests before replaying.
 
 ## What this is NOT
 

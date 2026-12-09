@@ -5,6 +5,7 @@ import {
   gitlab,
   resetGitlabCaches,
 } from '../../src/gitlab/index.js';
+import { SourceApiError, type SourceEnv } from '../../src/index.js';
 
 type Call = { method: string; url: string; headers: Record<string, string>; body?: unknown };
 type Reply = [number, unknown, Record<string, string>?];
@@ -52,6 +53,36 @@ async function settle<T>(p: Promise<T>): Promise<T> {
   if (!r.ok) throw r.e;
   return r.v;
 }
+
+/** The error a call rejects with; a call that succeeds fails the test. */
+function failure(p: Promise<unknown>): Promise<SourceApiError> {
+  return p.then(
+    () => {
+      throw new Error('expected a failure');
+    },
+    (e: unknown) => e as SourceApiError
+  );
+}
+
+function stubThrow(error: unknown): void {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      throw error;
+    })
+  );
+}
+
+function stubReply(reply: () => Response): void {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => reply())
+  );
+}
+
+/** A 200 whose body fails with `error` while it is being read. */
+const brokenBody = (error: Error) => () =>
+  new Response(new ReadableStream({ start: (c) => c.error(error) }), { status: 200 });
 
 const env = { token: 'glpat-x', forkOrg: '' };
 const REPO = 'https://gitlab.com/group/sub/repo';
@@ -458,17 +489,24 @@ describe('gitlab adapter — timeouts', () => {
     );
   });
 
-  it('propagates a non-timeout network failure unchanged (not dressed up as a timeout)', async () => {
+  it('reports a refused connection as unreachable and retryable, with the platform error as cause', async () => {
     const refused = Object.assign(new TypeError('fetch failed'), {
       cause: { code: 'ECONNREFUSED' },
     });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw refused;
-      })
-    );
-    await expect(gitlab.readFile(env, REPO, 'a', 'main')).rejects.toBe(refused);
+    stubThrow(refused);
+    const err = await failure(gitlab.readFile(env, REPO, 'a', 'main'));
+    expect({
+      name: err.name,
+      kind: err.kind,
+      retryable: err.retryable,
+      keptCause: err.cause === refused,
+    }).toEqual({ name: 'SourceApiError', kind: 'unreachable', retryable: true, keptCause: true });
+  });
+
+  it("keeps the platform error's text out of the message", async () => {
+    stubThrow(new TypeError('fetch failed'));
+    const err = await failure(gitlab.readFile(env, REPO, 'a', 'main'));
+    expect(err.message).not.toContain('fetch failed');
   });
 
   it('bounds each request with an abort signal', async () => {
@@ -874,8 +912,402 @@ describe('gitlab adapter — forks', () => {
       [`GET /projects/9`, () => [200, forkOf('me', { import_status: 'started' })]],
     ]);
     vi.useFakeTimers();
-    await expect(settle(gitlab.ensureFork(env, REPO))).rejects.toThrow(/still 'started'/);
+    await expect(settle(gitlab.ensureFork(env, REPO))).rejects.toThrow(/import not finished/);
   });
+});
+
+describe('gitlab adapter — failure kinds', () => {
+  const FILE = `GET /projects/${ID}/repository/files/a`;
+  const TREE = `GET /projects/${ID}/repository/tree`;
+  const ITEM = { id: 'x', name: 'f', type: 'blob', path: 'big/f', mode: '100644' };
+  const LOOP = `<https://gitlab.com/api/v4/projects/${ID}/repository/tree?page_token=loop>; rel="next"`;
+  const FORK = { id: 9, path: 'repo', web_url: 'https://gitlab.com/me/repo' };
+  const ONE_FILE = [{ path: 'x', content: '' }];
+
+  const read = (e: SourceEnv, url = REPO) => gitlab.readFile(e, url, 'a', 'main');
+
+  /** One way to each failure, run with whatever env the test gives. */
+  const failures = {
+    'a status is refused': (e: SourceEnv) => {
+      stubFetch([[FILE, () => [403, { message: 'no' }]]]);
+      return read(e);
+    },
+    'the retries of a 429 are spent': (e: SourceEnv) => {
+      stubFetch([[FILE, () => [429, {}]]]);
+      return read(e);
+    },
+    'no answer comes': (e: SourceEnv) => {
+      stubThrow(new TypeError('fetch failed'));
+      return read(e);
+    },
+    'a request passes its time': (e: SourceEnv) => {
+      stubThrow(new DOMException('aborted due to timeout', 'TimeoutError'));
+      return read(e);
+    },
+    'the reply is not JSON': (e: SourceEnv) => {
+      stubReply(() => new Response('<html>'));
+      return read(e);
+    },
+    'the reply lacks a field': (e: SourceEnv) => {
+      stubFetch([
+        [`GET /projects/${ID}`, () => [200, { id: 42 }]],
+        [`POST /projects/${ID}/merge_requests`, () => [201, {}]],
+      ]);
+      return gitlab.openPullRequest(e, REPO, 'feat', 'main', 'T', 'B');
+    },
+    'a pagination link leaves the origin': (e: SourceEnv) => {
+      stubFetch([[TREE, () => [200, [], { link: '<https://exfil.example/x>; rel="next"' }]]]);
+      return gitlab.getRepoTree(e, REPO, 'main');
+    },
+    'a listing is too long': (e: SourceEnv) => {
+      stubFetch([[TREE, () => [200, [ITEM], { link: LOOP }]]]);
+      return gitlab.listFiles(e, REPO, 'big', 'main');
+    },
+    'a listing below the root is empty': (e: SourceEnv) => {
+      stubFetch([[TREE, () => [200, []]]]);
+      return gitlab.listFiles(e, REPO, 'gone', 'main');
+    },
+    'a fork import fails': (e: SourceEnv) => {
+      stubFetch([[`POST /projects/${ID}/fork`, () => [201, { ...FORK, import_status: 'failed' }]]]);
+      return gitlab.ensureFork(e, REPO);
+    },
+    'a fork import outlasts its wait': (e: SourceEnv) => {
+      const started = { ...FORK, import_status: 'started' };
+      stubFetch([
+        [`POST /projects/${ID}/fork`, () => [201, started]],
+        [`GET /projects/9`, () => [200, started]],
+      ]);
+      return gitlab.ensureFork(e, REPO);
+    },
+    'the URL does not parse': (e: SourceEnv) => read(e, 'gitlab.com/group/repo'),
+    'the URL names no project': (e: SourceEnv) => read(e, 'https://gitlab.com/onlygroup'),
+    'files is empty': (e: SourceEnv) => gitlab.commitFiles(e, REPO, 'b', [], 'm'),
+    'the host is not listed': (e: SourceEnv) => read(e, 'https://gitlab.corp.example/a/b'),
+    'the URL is http': (e: SourceEnv) => read(e, 'http://gitlab.com/a/b'),
+  };
+
+  /** Fake timers, for the retry and poll waits some failures sit behind. */
+  const failWith = (name: keyof typeof failures, e: SourceEnv = env) => {
+    vi.useFakeTimers();
+    return settle(failure(failures[name](e)));
+  };
+
+  it.each([
+    [401, 'refused', false],
+    [403, 'refused', false],
+    [404, 'not-found', false],
+    [409, 'rejected', false],
+    [422, 'rejected', false],
+    [429, 'rate-limited', true],
+    [500, 'unavailable', true],
+    [503, 'unavailable', true],
+  ])(
+    'maps HTTP %i to %s, retryable: %s, keeping status and the body as detail',
+    async (status, kind, retryable) => {
+      stubFetch([[FILE, () => [status, { message: 'boom' }]]]);
+      vi.useFakeTimers();
+      const err = await settle(failure(read(env)));
+      expect(err).toMatchObject({ kind, retryable, status, detail: '{"message":"boom"}' });
+    }
+  );
+
+  it('cuts the body kept as detail to 300 characters', async () => {
+    stubReply(() => new Response('y'.repeat(400), { status: 422 }));
+    const err = await failure(read(env));
+    expect(err.detail).toBe('y'.repeat(300));
+  });
+
+  it('gives timed-out, retryable, with the platform error as cause, when a request passes its time', async () => {
+    const aborted = new DOMException('aborted due to timeout', 'TimeoutError');
+    stubThrow(aborted);
+    const err = await failure(read(env));
+    expect({ kind: err.kind, retryable: err.retryable, keptCause: err.cause === aborted }).toEqual({
+      kind: 'timed-out',
+      retryable: true,
+      keptCause: true,
+    });
+  });
+
+  it('gives timed-out, keeping status, when the time passes while the body is read', async () => {
+    stubReply(brokenBody(new DOMException('aborted due to timeout', 'TimeoutError')));
+    const err = await failure(read(env));
+    expect(err).toMatchObject({ kind: 'timed-out', status: 200 });
+  });
+
+  it('gives unreachable, keeping status, when the body breaks off', async () => {
+    stubReply(brokenBody(new TypeError('terminated')));
+    const err = await failure(read(env));
+    expect(err).toMatchObject({ kind: 'unreachable', status: 200 });
+  });
+
+  it('gives malformed-reply for a 2xx body that is not JSON, keeping status, no detail, the parse error as cause', async () => {
+    stubReply(() => new Response('<html>'));
+    const err = await failure(read(env));
+    expect({
+      kind: err.kind,
+      status: err.status,
+      detail: err.detail,
+      cause: (err.cause as Error).name,
+    }).toEqual({ kind: 'malformed-reply', status: 200, detail: undefined, cause: 'SyntaxError' });
+  });
+
+  it('keeps the body that is not JSON out of the message', async () => {
+    stubReply(() => new Response('<html>'));
+    const err = await failure(read(env));
+    expect(err.message).not.toContain('<html>');
+  });
+
+  it.each<[string, [string, () => Reply][], () => Promise<unknown>]>([
+    [
+      'an MR reply has no web_url',
+      [
+        [`GET /projects/${ID}`, () => [200, { id: 42 }]],
+        [`POST /projects/${ID}/merge_requests`, () => [201, { iid: 4 }]],
+      ],
+      () => gitlab.openPullRequest(env, REPO, 'feat', 'main', 'T', 'B'),
+    ],
+    [
+      'a reply is null',
+      [[`GET /projects/${ID}`, () => [200, null]]],
+      () => gitlab.getDefaultBranch(env, REPO),
+    ],
+    [
+      'a tree page is not a list',
+      [[TREE, () => [200, {}]]],
+      () => gitlab.getRepoTree(env, REPO, 'main'),
+    ],
+    [
+      'the open-MR reply is not a list',
+      [
+        [`GET /projects/${ID}/merge_requests`, () => [200, {}]],
+        [`GET /projects/${ID}`, () => [200, { id: 42 }]],
+        [`POST /projects/${ID}/merge_requests`, () => [409, {}]],
+      ],
+      () => gitlab.openPullRequest(env, REPO, 'feat', 'main', 'T', 'B'),
+    ],
+    [
+      'a pagination link is not a URL',
+      [[TREE, () => [200, [], { link: '<https://[bad>; rel="next"' }]]],
+      () => gitlab.getRepoTree(env, REPO, 'main'),
+    ],
+  ])('gives malformed-reply when %s', async (_name, routes, call) => {
+    stubFetch(routes);
+    const err = await failure(call());
+    expect(err.kind).toBe('malformed-reply');
+  });
+
+  it('gives malformed-reply for a pagination link to another origin, and sends no request to it', async () => {
+    const calls = stubFetch([
+      [TREE, () => [200, [], { link: '<https://exfil.example/x>; rel="next"' }]],
+    ]);
+    const err = await failure(gitlab.getRepoTree(env, REPO, 'main'));
+    expect({ kind: err.kind, hosts: calls.map((c) => new URL(c.url).host) }).toEqual({
+      kind: 'malformed-reply',
+      hosts: ['gitlab.com'],
+    });
+  });
+
+  it.each<[string, number, () => void]>([
+    ['page cap', 500, () => {}],
+    [
+      'time budget',
+      1,
+      () => {
+        vi.spyOn(Date, 'now')
+          .mockReturnValueOnce(0) // deadline = 0 + budget
+          .mockReturnValueOnce(0) // page 1: within budget
+          .mockReturnValue(10 ** 9); // page 2: past it
+      },
+    ],
+  ])(
+    'gives too-large, not retryable, for a listing past its %s, after %i requests',
+    async (_limit, requests, arrange) => {
+      const calls = stubFetch([[TREE, () => [200, [ITEM], { link: LOOP }]]]);
+      arrange();
+      const err = await failure(gitlab.listFiles(env, REPO, 'big', 'main'));
+      expect({ kind: err.kind, retryable: err.retryable, requests: calls.length }).toEqual({
+        kind: 'too-large',
+        retryable: false,
+        requests,
+      });
+    }
+  );
+
+  it('gives not-found, status 404, for an empty listing below the root', async () => {
+    const err = await failWith('a listing below the root is empty');
+    expect(err).toMatchObject({ kind: 'not-found', retryable: false, status: 404 });
+  });
+
+  it('gives rejected, not retryable, for a fork import reported failed', async () => {
+    const err = await failWith('a fork import fails');
+    expect(err).toMatchObject({ kind: 'rejected', retryable: false });
+  });
+
+  it('gives timed-out, retryable, for a fork import not finished within its wait', async () => {
+    const err = await failWith('a fork import outlasts its wait');
+    expect(err).toMatchObject({ kind: 'timed-out', retryable: true });
+  });
+
+  /** Runs a refusal against a stub that counts what reaches the network. */
+  const refusal = async (name: keyof typeof failures) => {
+    const calls = stubFetch([]);
+    const err = await failure(failures[name](env));
+    return { kind: err.kind, requests: calls.length };
+  };
+
+  it.each(['the URL does not parse', 'the URL names no project', 'files is empty'] as const)(
+    'refuses as invalid-input, before any request, when %s',
+    async (name) => {
+      expect(await refusal(name)).toEqual({ kind: 'invalid-input', requests: 0 });
+    }
+  );
+
+  it.each(['the host is not listed', 'the URL is http'] as const)(
+    'refuses as not-allowed, before any request, when %s',
+    async (name) => {
+      expect(await refusal(name)).toEqual({ kind: 'not-allowed', requests: 0 });
+    }
+  );
+
+  it.each<[string, string, () => Promise<unknown>]>([
+    [
+      'empty files at an address not served',
+      'invalid-input',
+      () => gitlab.commitFiles(env, 'https://evil.example/a/b', 'b', [], 'm'),
+    ],
+    [
+      'a URL that does not parse',
+      'invalid-input',
+      () => gitlab.commitFiles(env, 'not a url', 'b', ONE_FILE, 'm'),
+    ],
+    [
+      'an address not served that names no project',
+      'not-allowed',
+      () => read(env, 'https://evil.example/onlygroup'),
+    ],
+  ])('checks in order: %s is %s', async (_case, kind, call) => {
+    stubFetch([]);
+    const err = await failure(call());
+    expect(err.kind).toBe(kind);
+  });
+
+  it.each<[keyof typeof failures, RegExp]>([
+    ['no answer comes', /check the host is reachable, then retry/],
+    ['the reply is not JSON', /check the URL points at GitLab/],
+    ['the retries of a 429 are spent', /wait before trying again/],
+    ['the host is not listed', /GITLAB_HOSTS/],
+    ['a listing is too long', /narrow the prefix/],
+    ['a fork import fails', /delete that fork/],
+    ['a fork import outlasts its wait', /run ensureFork again/],
+  ])('names what to do in the message when %s', async (name, remedy) => {
+    const err = await failWith(name);
+    expect(err.message).toMatch(remedy);
+  });
+
+  /** A value only GitLab's replies hold; lower case, as a URL's host is read. */
+  const FORGE = 'forge-sentinel';
+  const forgeFork = { ...FORK, web_url: `https://gitlab.com/${FORGE}/repo` };
+
+  /** A first tree page linking to a same-origin address of GitLab's choosing. */
+  const followLink = (then: () => Response) => {
+    let pages = 0;
+    const link = `<https://gitlab.com/api/v4/${FORGE}>; rel="next"`;
+    stubReply(() => (pages++ ? then() : new Response('[]', { headers: { link } })));
+    return gitlab.getRepoTree(env, REPO, 'main');
+  };
+
+  it.each<[string, string, () => Promise<unknown>]>([
+    [
+      'a fork import fails',
+      'rejected',
+      () => {
+        stubFetch([
+          [`POST /projects/${ID}/fork`, () => [201, { ...forgeFork, import_status: 'failed' }]],
+        ]);
+        return gitlab.ensureFork(env, REPO);
+      },
+    ],
+    [
+      'a fork import outlasts its wait',
+      'timed-out',
+      () => {
+        const pending = { ...forgeFork, import_status: FORGE };
+        stubFetch([
+          [`POST /projects/${ID}/fork`, () => [201, pending]],
+          [`GET /projects/9`, () => [200, pending]],
+        ]);
+        return gitlab.ensureFork(env, REPO);
+      },
+    ],
+    [
+      'a pagination link leaves the origin',
+      'malformed-reply',
+      () => {
+        const link = `<https://${FORGE}.example/x>; rel="next"`;
+        stubFetch([[TREE, () => [200, [], { link }]]]);
+        return gitlab.getRepoTree(env, REPO, 'main');
+      },
+    ],
+    [
+      'a linked page is a 500',
+      'unavailable',
+      () => followLink(() => new Response('', { status: 500 })),
+    ],
+    [
+      'a linked page is not JSON',
+      'malformed-reply',
+      () => followLink(() => new Response('<html>')),
+    ],
+    [
+      'a linked page gets no answer',
+      'unreachable',
+      () =>
+        followLink(() => {
+          throw new TypeError('fetch failed');
+        }),
+    ],
+    [
+      'a read at the default branch fails',
+      'unavailable',
+      () => {
+        stubFetch([
+          [`GET /projects/${ID}/repository/files/`, () => [500, {}]],
+          [`GET /projects/${ID}`, () => [200, { default_branch: FORGE }]],
+        ]);
+        return gitlab.readFile(env, REPO, 'a');
+      },
+    ],
+    [
+      'the lookup of an existing fork fails',
+      'unavailable',
+      () => {
+        stubFetch([
+          [`POST /projects/${ID}/fork`, () => [409, {}]],
+          [`GET /user`, () => [200, { username: 'me' }]],
+          [`GET /projects/${ID}`, () => [200, { id: 1, path: FORGE }]],
+          [`GET /projects/me%2F${FORGE}`, () => [500, {}]],
+        ]);
+        return gitlab.ensureFork(env, REPO);
+      },
+    ],
+  ])("keeps GitLab's text out of the message when %s", async (_case, kind, call) => {
+    vi.useFakeTimers();
+    const err = await settle(failure(call()));
+    expect({ kind: err.kind, carried: err.message.includes(FORGE) }).toEqual({
+      kind,
+      carried: false,
+    });
+  });
+
+  it.each(Object.keys(failures) as (keyof typeof failures)[])(
+    'keeps the token out of message, detail and cause when %s',
+    async (name) => {
+      const err = await failWith(name, { token: 'SENTINEL-TOKEN', forkOrg: '' });
+      expect([err.message, err.detail, String(err.cause)].join('\n')).not.toContain(
+        'SENTINEL-TOKEN'
+      );
+    }
+  );
 });
 
 describe('gitlab adapter — merge requests', () => {
