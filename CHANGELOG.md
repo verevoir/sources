@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-09
 
 - **A GitLab project can be named by its numeric id.** A project URL whose project part is one segment of digits with no leading zero (`https://gitlab.com/278964`) names the project with that id, with `baseUrl` set or not, and every request for it goes to `/projects/<id>/…`; `parseGitlabProjectUrl`'s `projectPath` then holds the digits, and a fork in `openPullRequest`'s `head` may be named by id too. A project part with a `/` is a path as before, and one segment that is not an id is `invalid-input` before any request. What a project URL may be is under "Canonical usage — GitLab" in the README. Additive; no migration.
 
