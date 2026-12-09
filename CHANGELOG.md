@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 — 2026-12-09
 
 - **The GitLab adapter sends to the address its caller gives, and accepts `http` where that address is this machine.** `SourceEnv` gains an optional `baseUrl`, the forge's own address (`https` on any host, or `http` to `localhost`, `127.0.0.1` or `[::1]`). With it set, the adapter sends only to `baseUrl`'s origin, with the API base `<baseUrl>/api/v4`, serves only project URLs under it, and does not read `GITLAB_HOSTS`; a forge on this machine where nothing listens is `unreachable`. The GitHub adapter refuses an env with `baseUrl` (`not-allowed`); `fs` and `notion` ignore it. `isGitlabUrl(url, env?)` and `parseGitlabProjectUrl(input, baseUrl?)` take an optional argument and answer as before without it. A GitLab refusal's message no longer repeats the project URL, and a project URL that does not parse keeps no `cause`, since the platform's error would carry the URL. The rule is under "Canonical usage — GitLab" in the README. Additive; no migration.
 
