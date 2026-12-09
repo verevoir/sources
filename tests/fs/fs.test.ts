@@ -46,6 +46,16 @@ describe('readFile', () => {
     expect(result.sha).toMatch(/^[a-f0-9]{40}$/);
   });
 
+  it('ignores a baseUrl in the env, reading the file as without it', async () => {
+    await fsPromises.writeFile(join(root, 'a.txt'), 'hello world\n', 'utf8');
+    const withBase = await readFile(
+      { ...env, baseUrl: 'https://forge.example.org' },
+      root,
+      'a.txt'
+    );
+    expect(withBase).toEqual(await readFile(env, root, 'a.txt'));
+  });
+
   it('throws SourceApiError with status=404 on missing file', async () => {
     try {
       await readFile(env, root, 'missing.txt');

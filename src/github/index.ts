@@ -10,6 +10,10 @@
 // contents read+write, workflows (if touching .github/workflows/*),
 // pull-requests write. Read-only callers can skip the write permissions.
 //
+// A `baseUrl` in the env is refused (`not-allowed`) rather than ignored:
+// ignoring it would send the token to api.github.com when the caller meant
+// another forge.
+//
 // What this is NOT: a general-purpose Octokit replacement. Functions
 // here cover the SourceAdapter shape (read, list, tree, write, branch,
 // fork, PR open).
@@ -110,6 +114,14 @@ async function ghCall<T>(
   body?: Record<string, unknown>,
   shown: string = path
 ): Promise<T> {
+  if (env.baseUrl) {
+    throw new SourceApiError(
+      'baseUrl is set; the GitHub adapter sends only to api.github.com — unset it for GitHub',
+      undefined,
+      undefined,
+      { kind: 'not-allowed' }
+    );
+  }
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.token}`,
     Accept: 'application/vnd.github+json',

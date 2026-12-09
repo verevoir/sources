@@ -5,19 +5,29 @@
 // one place for headers + error mapping, reads, atomic multi-file commits
 // via the commits API, branch + fork primitives, merge-request opens.
 //
-// Hosts: gitlab.com, plus exactly the hosts an operator lists in `GITLAB_HOSTS`
-// (comma-separated) for self-hosted instances. There is deliberately no
-// "looks like GitLab" heuristic: the API base is derived from the repo URL's own
-// origin, so any host that routes here is a host the token is sent to — a
-// `gitlab.*` pattern would hand GITLAB_TOKEN to `gitlab.com.evil.io` on a
-// prompt-injected URL. HTTPS only, for the same reason. The adapter enforces
-// this itself — a URL off the list is refused before any request — so a caller
-// that skips `isGitlabUrl` cannot leak the token either.
+// Hosts, with `env.baseUrl` unset: gitlab.com, plus exactly the hosts an
+// operator lists in `GITLAB_HOSTS` (comma-separated) for self-hosted instances.
+// There is deliberately no "looks like GitLab" heuristic: the API base is
+// derived from the repo URL's own origin, so any host that routes here is a host
+// the token is sent to — a `gitlab.*` pattern would hand GITLAB_TOKEN to
+// `gitlab.com.evil.io` on a prompt-injected URL. HTTPS only, for the same
+// reason; `GITLAB_HOSTS` is the whole process's, so a loopback entry there would
+// serve every caller.
+//
+// Hosts, with `env.baseUrl` set: only URLs under it, with the API base
+// `<baseUrl>/api/v4`; `GITLAB_HOSTS` is not read. `http` is accepted only to
+// localhost, 127.0.0.1 or [::1], where the token crosses no network (see
+// `parseBaseUrl`). `baseUrl` is the caller's own, trusted to be the forge it
+// means: the token goes wherever it points.
+//
+// Either way the adapter enforces this itself — a URL off the rule is refused
+// before any request — so a caller that skips `isGitlabUrl` cannot leak the
+// token either.
 //
 // Auth: `env.token` is a GitLab PAT / project / group access token, sent as
 // `Authorization: Bearer` (which fetch strips on a cross-origin redirect — a
 // custom `PRIVATE-TOKEN` header would be forwarded). Every request, including
-// pagination links, is pinned to the repo URL's origin. Scopes: `read_api` for
+// pagination links, is pinned to the API base's origin. Scopes: `read_api` for
 // reads; `api` for writes, forks and merge requests. An empty token is allowed —
 // public projects read anonymously — and a refusal then names GITLAB_TOKEN. One
 // GITLAB_TOKEN serves every routed host, so a process whose projects span
@@ -35,6 +45,7 @@ import {
   type TreeEntry,
   type RepoTree,
 } from '../index.js';
+import { parseBaseUrl } from '../base-url.js';
 
 /** Page cap for a recursive tree walk (100 entries/page). Past it the tree is
  * returned with `truncated: true`, as GitHub's tree API does at its own cap. */
@@ -69,10 +80,34 @@ function gitlabHosts(): string[] {
   return ['gitlab.com', 'www.gitlab.com', ...extra];
 }
 
-/** True when `url` is an https URL on gitlab.com or a host in `GITLAB_HOSTS`. */
-export function isGitlabUrl(url: string): boolean {
+/** `base`'s path (`''` for a root address); `parseBaseUrl` has already dropped
+ * any trailing `/`. */
+function basePath(base: URL): string {
+  return base.pathname === '/' ? '' : base.pathname;
+}
+
+/** The one rule for "under `baseUrl`", shared by `project`, `isGitlabUrl` and
+ * `parseGitlabProjectUrl` so the three cannot disagree: same scheme, host and
+ * port, and a path equal to the base's or continuing below it at a `/`. Gives
+ * the path below the base, or undefined when `u` is not under it. */
+function underBase(u: URL, base: URL): string | undefined {
+  if (u.protocol !== base.protocol || u.host !== base.host) return undefined;
+  const bp = basePath(base);
+  if (u.pathname === bp || u.pathname.startsWith(`${bp}/`)) return u.pathname.slice(bp.length);
+  return undefined;
+}
+
+/** True where the adapter, given `env`, may send to `url`: with `env.baseUrl`
+ * set, an URL under it; otherwise an https URL on gitlab.com or a host in
+ * `GITLAB_HOSTS`. It does not judge whether `url` names a project: `baseUrl`
+ * itself, or a one-segment path under it, is true here and refused by the
+ * adapter as `invalid-input`. Throws the `SourceApiError` the adapter would throw for a
+ * `baseUrl` it refuses, rather than answering false. */
+export function isGitlabUrl(url: string, env?: Pick<SourceEnv, 'baseUrl'>): boolean {
+  const base = env?.baseUrl ? parseBaseUrl(env.baseUrl) : undefined;
   try {
     const u = new URL(url);
+    if (base) return underBase(u, base) !== undefined;
     return u.protocol === 'https:' && gitlabHosts().includes(u.hostname.toLowerCase());
   } catch {
     return false;
@@ -85,43 +120,79 @@ export function isGitlabUrl(url: string): boolean {
  * paths without the `/-/` separator are indistinguishable from nested groups
  * and are not stripped — pass the project URL itself. Throws `SourceApiError`
  * of kind `invalid-input` for a string that is not a URL or names no
- * `<namespace>/<project>`. It does not check the host: see `isGitlabUrl`. */
-export function parseGitlabProjectUrl(input: string): { apiBase: string; projectPath: string } {
+ * `<namespace>/<project>`.
+ *
+ * Without `baseUrl` the API base is `<origin>/api/v4` and the host is not
+ * checked: see `isGitlabUrl`. With `baseUrl` (judged by `parseBaseUrl`, whose
+ * refusals it throws) the API base is `<baseUrl>/api/v4`, the project path is
+ * what lies below `baseUrl`, and a URL not under it is `not-allowed`. */
+export function parseGitlabProjectUrl(
+  input: string,
+  baseUrl?: string
+): { apiBase: string; projectPath: string } {
+  const base = baseUrl ? parseBaseUrl(baseUrl) : undefined;
   const u = toUrl(input);
-  const projectPath = u.pathname
+  if (base) {
+    const rest = underBase(u, base);
+    if (rest === undefined) {
+      throw new SourceApiError(
+        'project URL is not under baseUrl — use a project URL under baseUrl, or set baseUrl to the forge it is on',
+        undefined,
+        undefined,
+        { kind: 'not-allowed' }
+      );
+    }
+    return { apiBase: `${base.origin}${basePath(base)}/api/v4`, projectPath: projectPathOf(rest) };
+  }
+  const host = u.hostname.toLowerCase() === 'www.gitlab.com' ? 'gitlab.com' : u.host;
+  return { apiBase: `${u.protocol}//${host}/api/v4`, projectPath: projectPathOf(u.pathname) };
+}
+
+/** `<namespace>/<project>` from a URL path: `.git`, a trailing `/` and a `/-/…`
+ * suffix stripped. The message gives the segment count, not the input. */
+function projectPathOf(path: string): string {
+  const projectPath = path
     .split('/-/')[0]
     .replace(/\.git$/, '')
     .replace(/^\/+|\/+$/g, '');
   if (!projectPath.includes('/')) {
+    const segments = projectPath ? projectPath.split('/').length : 0;
     throw new SourceApiError(
-      `Cannot parse GitLab project URL (need <namespace>/<project>): ${input}`,
+      `Cannot parse GitLab project URL: its path has ${segments} segment${segments === 1 ? '' : 's'}; ` +
+        'need <namespace>/<project>',
       undefined,
       undefined,
       { kind: 'invalid-input' }
     );
   }
-  const host = u.hostname.toLowerCase() === 'www.gitlab.com' ? 'gitlab.com' : u.host;
-  return { apiBase: `${u.protocol}//${host}/api/v4`, projectPath };
+  return projectPath;
 }
 
 function toUrl(input: string): URL {
   try {
     return new URL(input.trim());
-  } catch (err) {
-    throw new SourceApiError(`Cannot parse GitLab project URL: ${input}`, undefined, undefined, {
+  } catch {
+    // No cause: Node's invalid-URL error carries the input, which may hold a credential.
+    throw new SourceApiError('Cannot parse GitLab project URL', undefined, undefined, {
       kind: 'invalid-input',
-      cause: err,
     });
   }
 }
 
-function project(url: string): { apiBase: string; projectPath: string; id: string } {
+function project(
+  env: SourceEnv,
+  url: string
+): { apiBase: string; projectPath: string; id: string } {
+  if (env.baseUrl) {
+    const p = parseGitlabProjectUrl(url, env.baseUrl);
+    return { ...p, id: encodeURIComponent(p.projectPath) };
+  }
   // Ahead of the host check so an unparseable URL is not reported as a refused
   // host. It sends nothing, so the token still goes only to a checked host.
   toUrl(url);
   if (!isGitlabUrl(url)) {
     throw new SourceApiError(
-      `Not a GitLab URL this adapter will send credentials to: ${url} — ` +
+      'Not a GitLab URL this adapter will send credentials to — ' +
         'https on gitlab.com or a host listed in GITLAB_HOSTS',
       undefined,
       undefined,
@@ -194,7 +265,7 @@ function listReply<T>(data: T[], what: string): T[] {
 
 /** Internal: one place for headers + error mapping. `path` is relative to
  * `apiBase`, or an absolute URL (a pagination link) that must share its
- * origin — the token is never sent anywhere else. `shown` names the request in
+ * origin — the token is never sent off that origin. `shown` names the request in
  * a failure's message: pass it when `path` holds text from a GitLab reply, which
  * no message carries. Returns the parsed body and the raw response (for
  * pagination / header-only reads). */
@@ -322,10 +393,10 @@ export function resetGitlabCaches(): void {
   defaultBranches.clear();
 }
 
-/** GET /projects/:id → default_branch, remembered per project for
+/** GET /projects/:id → default_branch, remembered per API base and project for
  * `DEFAULT_BRANCH_TTL_MS`. */
 export async function getDefaultBranch(env: SourceEnv, repoUrl: string): Promise<string> {
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   const key = `${apiBase}/${id}`;
   const hit = defaultBranches.get(key);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.branch;
@@ -352,7 +423,7 @@ export async function readFile(
   path: string,
   ref?: string
 ): Promise<ReadFileResult> {
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   const r = ref || (await getDefaultBranch(env, repoUrl));
   const { data } = await glCall<{ content?: string; encoding?: string; blob_id?: string }>(
     env,
@@ -380,7 +451,7 @@ function walkTree(
   recursive: boolean,
   ref?: string
 ): Promise<{ items: GlTreeItem[]; truncated: boolean }> {
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   const params = new URLSearchParams({ per_page: '100', pagination: 'keyset' });
   if (prefix) params.set('path', prefix);
   if (ref) params.set('ref', ref);
@@ -465,7 +536,7 @@ async function blobIdAt(
   path: string,
   ref: string
 ): Promise<string | null> {
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   try {
     const { res } = await glCall<void>(
       env,
@@ -483,7 +554,7 @@ async function blobIdAt(
 /** Ensure `branch` exists — a no-op if present, else created off the default
  * branch's tip. */
 export async function ensureBranch(env: SourceEnv, repoUrl: string, branch: string): Promise<void> {
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   try {
     await glCall(
       env,
@@ -531,7 +602,7 @@ export async function commitFiles(
       kind: 'invalid-input',
     });
   }
-  const { apiBase, id } = project(repoUrl);
+  const { apiBase, id } = project(env, repoUrl);
   await ensureBranch(env, repoUrl, branch);
   const actions = await mapBounded(files, PROBE_CONCURRENCY, async (f) => ({
     action: (await blobIdAt(env, repoUrl, f.path, branch)) === null ? 'create' : 'update',
@@ -608,7 +679,7 @@ async function findFork(
  * Returns the fork's web URL. An import GitLab reports failed is `rejected`;
  * one not finished within the wait is `timed-out`. */
 export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<string> {
-  const { apiBase, id } = project(upstreamUrl);
+  const { apiBase, id } = project(env, upstreamUrl);
   let fork: GlProject;
   try {
     ({ data: fork } = await glCall<GlProject>(
@@ -673,7 +744,7 @@ export async function openPullRequest(
   title: string,
   body: string
 ): Promise<string> {
-  const target = project(targetUrl);
+  const target = project(env, targetUrl);
   const split = head.lastIndexOf(':');
   const sourceId = split === -1 ? target.id : encodeURIComponent(head.slice(0, split));
   const sourceBranch = split === -1 ? head : head.slice(split + 1);
