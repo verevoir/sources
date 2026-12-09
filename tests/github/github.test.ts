@@ -66,6 +66,52 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+describe('github adapter — a baseUrl in the env', () => {
+  const withBase: SourceEnv = { ...env, baseUrl: 'https://gitlab.example.com' };
+  const repo = 'https://github.com/foo/bar';
+  const rejection = (p: Promise<unknown>) =>
+    p.then(
+      () => 'resolved',
+      (e: unknown) => ({ kind: (e as SourceApiError).kind, requests: calls.length })
+    );
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['getDefaultBranch', () => getDefaultBranch(withBase, repo)],
+    ['readFile', () => readFile(withBase, repo, 'a.md')],
+    ['listFiles', () => listFiles(withBase, repo, 'docs')],
+    ['getRepoTree', () => getRepoTree(withBase, repo, 'main')],
+    ['isFresh', () => isFresh(withBase, repo, 'a.md', 'sha')],
+    ['ensureBranch', () => ensureBranch(withBase, repo, 'work')],
+    ['writeFile', () => writeFile(withBase, repo, 'a.md', 'x', 'work', 'msg')],
+    ['ensureFork', () => ensureFork(withBase, repo)],
+    ['openPullRequest', () => openPullRequest(withBase, repo, 'work', 'main', 't', 'b')],
+    ['commitFiles', () => commitFiles(withBase, repo, 'work', [{ path: 'a', content: '' }], 'm')],
+  ])('%s refuses as not-allowed, before any request, when env has a baseUrl', async (_n, run) => {
+    scriptFetch([]);
+    expect(await rejection(run())).toEqual({ kind: 'not-allowed', requests: 0 });
+  });
+
+  it('names the remedy in its baseUrl refusal: unset it', async () => {
+    scriptFetch([]);
+    const err = await readFile(withBase, repo, 'a.md').catch((e: unknown) => e as SourceApiError);
+    expect(err.message).toContain('unset it for GitHub');
+  });
+
+  it('reports an unparseable repo URL as invalid-input before refusing baseUrl', async () => {
+    scriptFetch([]);
+    expect(await rejection(readFile(withBase, 'not a repo', 'a.md'))).toEqual({
+      kind: 'invalid-input',
+      requests: 0,
+    });
+  });
+
+  it('treats an empty baseUrl as unset and sends to api.github.com', async () => {
+    scriptFetch([{ status: 200, body: { default_branch: 'trunk' } }]);
+    await getDefaultBranch({ ...env, baseUrl: '' }, repo);
+    expect(calls.map((c) => c.url)).toEqual(['https://api.github.com/repos/foo/bar']);
+  });
+});
+
 describe('parseGithubRepoUrl', () => {
   it('parses https URLs with .git suffix', () => {
     expect(parseGithubRepoUrl('https://github.com/foo/bar.git')).toEqual({

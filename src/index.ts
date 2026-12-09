@@ -7,8 +7,8 @@
 // under the same contract.
 //
 // Adapters expose individual functions taking `(env, ...args)` rather
-// than a class. The env carries the auth token + the org we fork into
-// on permissions failure. Subpaths are imported on demand so consumers
+// than a class. The env carries the auth token, the org we fork into
+// on permissions failure, and optionally the forge's address. Subpaths are imported on demand so consumers
 // only pay for the implementations they use.
 //
 // Read-only sources implement the read half (readFile, listFiles,
@@ -26,6 +26,12 @@ export interface SourceEnv {
    * during a write. Not all sources need it (read-only adapters
    * ignore). */
   forkOrg: string;
+  /** The forge's own address, as copied from the browser (for example
+   * `https://gitlab.example.com`, or `http://127.0.0.1:8929`), optionally with a
+   * path where the forge is served below its host. `''` is unset. GitLab reads
+   * it, GitHub refuses it (`not-allowed`), and fs and notion ignore it. The rule
+   * is in README "Canonical usage — GitLab". */
+  baseUrl?: string;
 }
 
 /** Why a `SourceApiError` was thrown. README "## Errors" says what each

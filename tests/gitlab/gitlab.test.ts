@@ -1,3 +1,6 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { inspect } from 'node:util';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   isGitlabUrl,
@@ -89,7 +92,101 @@ const REPO = 'https://gitlab.com/group/sub/repo';
 const ID = encodeURIComponent('group/sub/repo');
 const FORK_ID = encodeURIComponent('forks/team/repo');
 
-afterEach(() => {
+/** What a stand-in forge saw of one request. */
+type Seen = { method: string; url: string; authorization?: string };
+type Forge = { baseUrl: string; port: number; requests: Seen[]; close: () => Promise<void> };
+type ForgeHandler = (req: IncomingMessage, res: ServerResponse, origin: string) => void;
+const forges: Forge[] = [];
+
+/** A forge stood in on this machine: a real HTTP server on 127.0.0.1 that
+ * records each request, so the adapter reaches it through the real `fetch`. */
+async function startForge(handler: ForgeHandler): Promise<Forge> {
+  const requests: Seen[] = [];
+  const server = createServer((req, res) => {
+    requests.push({
+      method: req.method ?? 'GET',
+      url: req.url ?? '',
+      authorization: req.headers.authorization,
+    });
+    handler(req, res, `http://${req.headers.host}`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const forge: Forge = {
+    baseUrl: `http://127.0.0.1:${port}`,
+    port,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+  forges.push(forge);
+  return forge;
+}
+
+const TEAM_ID = encodeURIComponent('team/repo');
+const TREE_PAGES = ['a.md', 'b.md', 'c.md'].map((path) => [
+  { id: `id-${path}`, name: path, type: 'blob', path, mode: '100644' },
+]);
+
+/** Answers GitLab's project, file and tree endpoints for `team/repo` served
+ * below `prefix`; the file's content names the ref it was asked for, and each
+ * tree page links `rel="next"` to the same server. */
+function gitlabAnswers(prefix = '', branch = 'main'): ForgeHandler {
+  return (req, res, origin) => {
+    const u = new URL(req.url ?? '/', origin);
+    const json = (body: unknown, headers: Record<string, string> = {}) => {
+      res.writeHead(200, { 'content-type': 'application/json', ...headers });
+      res.end(JSON.stringify(body));
+    };
+    const api = `${prefix}/api/v4/projects/${TEAM_ID}`;
+    if (u.pathname === api) return json({ default_branch: branch });
+    if (u.pathname.startsWith(`${api}/repository/files/`)) {
+      const content = Buffer.from(`from ${u.searchParams.get('ref')}`).toString('base64');
+      return json({ content, encoding: 'base64', blob_id: 'blob1' });
+    }
+    if (u.pathname === `${api}/repository/tree`) {
+      const page = Number(u.searchParams.get('page') ?? 1);
+      const link =
+        page < TREE_PAGES.length
+          ? { link: `<${origin}${u.pathname}?page=${page + 1}>; rel="next"` }
+          : {};
+      return json(TREE_PAGES[page - 1], link);
+    }
+    res.writeHead(404);
+    res.end('{}');
+  };
+}
+
+/** Stub `fetch` to answer every request with a file reply; returns the URLs. */
+function stubRecording(): string[] {
+  const urls: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      urls.push(url);
+      return new Response(JSON.stringify({ content: '', blob_id: 'b' }), { status: 200 });
+    })
+  );
+  return urls;
+}
+
+const forgeEnv = (baseUrl: string): SourceEnv => ({ ...env, baseUrl });
+
+/** The error a synchronous call throws; a call that returns fails the test. */
+function thrown(f: () => unknown): SourceApiError {
+  try {
+    f();
+  } catch (e) {
+    return e as SourceApiError;
+  }
+  throw new Error('expected a throw');
+}
+
+afterEach(async () => {
+  await Promise.all(forges.splice(0).map((f) => f.close()));
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -143,14 +240,173 @@ describe('parseGitlabProjectUrl', () => {
     );
   });
 
-  it('rejects a string that is not a URL at all, as a SourceApiError', () => {
-    expect(() => parseGitlabProjectUrl('gitlab.com/group/repo')).toThrow(
-      /Cannot parse GitLab project URL: gitlab\.com\/group\/repo/
-    );
+  it('rejects a string that is not a URL as invalid-input, its message naming the rule and not the input', () => {
+    const err = thrown(() => parseGitlabProjectUrl('gitlab.com/group/repo'));
+    expect({ kind: err.kind, carriesInput: err.message.includes('group/repo') }).toEqual({
+      kind: 'invalid-input',
+      carriesInput: false,
+    });
   });
 
   it('rejects a URL without a namespace/project path', () => {
     expect(() => parseGitlabProjectUrl('https://gitlab.com/onlygroup')).toThrow(/namespace/);
+  });
+
+  it('gives the path’s segment count, not the path, for a URL naming no project', () => {
+    expect(thrown(() => parseGitlabProjectUrl('https://gitlab.com/onlygroup')).message).toMatch(
+      /its path has 1 segment; need <namespace>\/<project>/
+    );
+  });
+});
+
+describe('isGitlabUrl with baseUrl', () => {
+  it.each([
+    {
+      label: 'a URL under it',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/t/r',
+      expected: true,
+    },
+    {
+      label: 'a loopback http URL under it',
+      base: 'http://127.0.0.1:8929',
+      url: 'http://127.0.0.1:8929/t/r',
+      expected: true,
+    },
+    {
+      label: 'gitlab.com when baseUrl is elsewhere',
+      base: 'https://forge.example.org',
+      url: 'https://gitlab.com/t/r',
+      expected: false,
+    },
+    {
+      label: 'a URL on another port',
+      base: 'http://127.0.0.1:8929',
+      url: 'http://127.0.0.1:8930/t/r',
+      expected: false,
+    },
+    {
+      label: 'a URL that does not parse',
+      base: 'https://forge.example.org',
+      url: 'not a url',
+      expected: false,
+    },
+  ])('is $expected for $label', ({ base, url, expected }) => {
+    expect(isGitlabUrl(url, { baseUrl: base })).toBe(expected);
+  });
+
+  it('is true for gitlab.com when baseUrl is empty, as an empty baseUrl is unset', () => {
+    expect(isGitlabUrl('https://gitlab.com/t/r', { baseUrl: '' })).toBe(true);
+  });
+
+  it('is false for a host listed in GITLAB_HOSTS when baseUrl names another', () => {
+    vi.stubEnv('GITLAB_HOSTS', 'code.example.com');
+    const env = { baseUrl: 'https://forge.example.org' };
+    expect(isGitlabUrl('https://code.example.com/a/b', env)).toBe(false);
+  });
+
+  it('reads GITLAB_HOSTS when baseUrl is absent, undefined or empty', () => {
+    vi.stubEnv('GITLAB_HOSTS', 'code.example.com');
+    const url = 'https://code.example.com/a/b';
+    expect([isGitlabUrl(url), isGitlabUrl(url, {}), isGitlabUrl(url, { baseUrl: '' })]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it.each([
+    { label: 'a user part', base: 'https://u:p@forge.example.org', kind: 'invalid-input' },
+    { label: 'http to another host', base: 'http://example.com', kind: 'not-allowed' },
+  ])(
+    'throws the adapter’s $kind refusal, not false, for a baseUrl with $label',
+    ({ base, kind }) => {
+      const err = thrown(() => isGitlabUrl('https://forge.example.org/t/r', { baseUrl: base }));
+      expect(err.kind).toBe(kind);
+    }
+  );
+});
+
+describe('parseGitlabProjectUrl with baseUrl', () => {
+  it.each([
+    {
+      label: 'a root base',
+      base: 'https://forge.example.org',
+      url: 'https://forge.example.org/t/r',
+      apiBase: 'https://forge.example.org/api/v4',
+      projectPath: 't/r',
+    },
+    {
+      label: 'a path base with a trailing slash',
+      base: 'https://forge.example.org/gl/',
+      url: 'https://forge.example.org/gl/t/r',
+      apiBase: 'https://forge.example.org/gl/api/v4',
+      projectPath: 't/r',
+    },
+    {
+      label: 'a .git suffix stripped',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/t/r.git',
+      apiBase: 'https://forge.example.org/gl/api/v4',
+      projectPath: 't/r',
+    },
+    {
+      label: 'a /-/ suffix stripped',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/t/r/-/tree/main',
+      apiBase: 'https://forge.example.org/gl/api/v4',
+      projectPath: 't/r',
+    },
+    {
+      label: 'nested groups kept',
+      base: 'https://forge.example.org',
+      url: 'https://forge.example.org/a/b/c',
+      apiBase: 'https://forge.example.org/api/v4',
+      projectPath: 'a/b/c',
+    },
+    {
+      label: 'a loopback http base with a port',
+      base: 'http://127.0.0.1:8929',
+      url: 'http://127.0.0.1:8929/t/r',
+      apiBase: 'http://127.0.0.1:8929/api/v4',
+      projectPath: 't/r',
+    },
+  ])('gives the API base and project path for $label', ({ base, url, apiBase, projectPath }) => {
+    expect(parseGitlabProjectUrl(url, base)).toEqual({ apiBase, projectPath });
+  });
+
+  it('refuses a URL not under baseUrl as not-allowed', () => {
+    const err = thrown(() =>
+      parseGitlabProjectUrl('https://other.example.org/t/r', 'https://forge.example.org/gl')
+    );
+    expect(err.kind).toBe('not-allowed');
+  });
+
+  it.each([
+    {
+      label: 'a URL under baseUrl naming no project',
+      url: 'https://forge.example.org/gl/onlygroup',
+    },
+    { label: 'baseUrl itself', url: 'https://forge.example.org/gl' },
+  ])('refuses $label, which names no project, as invalid-input', ({ url }) => {
+    const err = thrown(() => parseGitlabProjectUrl(url, 'https://forge.example.org/gl'));
+    expect(err.kind).toBe('invalid-input');
+  });
+
+  it('keeps no cause for a project URL that does not parse', () => {
+    const err = thrown(() => parseGitlabProjectUrl('not a url', 'https://forge.example.org'));
+    expect({ kind: err.kind, cause: err.cause }).toEqual({
+      kind: 'invalid-input',
+      cause: undefined,
+    });
+  });
+
+  it('keeps no cause for a baseUrl that does not parse', () => {
+    const err = thrown(() => parseGitlabProjectUrl('https://a.example/t/r', 'not a url'));
+    expect({ kind: err.kind, cause: err.cause }).toEqual({
+      kind: 'invalid-input',
+      cause: undefined,
+    });
   });
 });
 
@@ -471,6 +727,325 @@ describe('gitlab adapter — the token never leaves the repo URL’s origin', ()
     ]);
     await expect(gitlab.getRepoTree(env, REPO, 'main')).rejects.toThrow(/cross-origin/);
     expect(calls).toHaveLength(1);
+  });
+});
+
+// A hung stand-in server is not tested: AbortSignal.timeout is not driven by
+// fake timers, so it would wait out the real 30 s. "bounds each request with an
+// abort signal" below holds the time-out for every API base.
+describe('gitlab adapter — baseUrl, against a stand-in forge', () => {
+  const projectAt = (f: Forge) => `${f.baseUrl}/team/repo`;
+
+  it('reads a file from the forge at baseUrl, by a project URL under it', async () => {
+    const forge = await startForge(gitlabAnswers());
+    const got = await gitlab.readFile(forgeEnv(forge.baseUrl), projectAt(forge), 'a.md');
+    expect(got).toEqual({ kind: 'found', content: 'from main', sha: 'blob1' });
+  });
+
+  it('walks every tree page the forge at baseUrl links', async () => {
+    const forge = await startForge(gitlabAnswers());
+    const tree = await gitlab.getRepoTree(forgeEnv(forge.baseUrl), projectAt(forge), 'main');
+    expect(tree.entries.map((e) => e.path)).toEqual(['a.md', 'b.md', 'c.md']);
+  });
+
+  it.each([
+    {
+      label: 'getRepoTree',
+      call: (e: SourceEnv, p: string) => gitlab.getRepoTree(e, p, 'main'),
+    },
+    {
+      label: 'readFile without a ref, which looks up the default branch',
+      call: (e: SourceEnv, p: string) => gitlab.readFile(e, p, 'a.md'),
+    },
+  ])('sends the token on every request to the forge at baseUrl for $label', async ({ call }) => {
+    const forge = await startForge(gitlabAnswers());
+    await call(forgeEnv(forge.baseUrl), projectAt(forge));
+    const seen = new Set(forge.requests.map((r) => r.authorization));
+    expect(seen).toEqual(new Set(['Bearer glpat-x']));
+  });
+
+  it('gives unreachable, retryable, for a baseUrl on this machine where nothing listens', async () => {
+    const closed = await startForge(gitlabAnswers());
+    await closed.close();
+    const read = gitlab.readFile(forgeEnv(closed.baseUrl), projectAt(closed), 'a.md', 'main');
+    const err = await failure(read);
+    expect({ kind: err.kind, retryable: err.retryable }).toEqual({
+      kind: 'unreachable',
+      retryable: true,
+    });
+  });
+
+  it('sends to <baseUrl>/api/v4 when baseUrl has a path below its host', async () => {
+    const forge = await startForge(gitlabAnswers('/gl'));
+    const baseUrl = `${forge.baseUrl}/gl`;
+    await gitlab.readFile(forgeEnv(baseUrl), `${baseUrl}/team/repo`, 'a.md', 'main');
+    expect(forge.requests.map((r) => r.url.startsWith('/gl/api/v4/'))).toEqual([true]);
+  });
+
+  it('refuses a pagination link off baseUrl’s origin and sends nothing to it', async () => {
+    const other = await startForge((_req, res) => {
+      res.writeHead(200);
+      res.end('[]');
+    });
+    const forge = await startForge((_req, res) => {
+      res.writeHead(200, { link: `<${other.baseUrl}/api/v4/x>; rel="next"` });
+      res.end('[]');
+    });
+    const walk = gitlab.getRepoTree(forgeEnv(forge.baseUrl), projectAt(forge), 'main');
+    const err = await failure(walk);
+    expect({ kind: err.kind, secondServerRequests: other.requests.length }).toEqual({
+      kind: 'malformed-reply',
+      secondServerRequests: 0,
+    });
+  });
+
+  it('follows a same-origin pagination link outside baseUrl’s path, as the pin is by origin', async () => {
+    const forge = await startForge((req, res, origin) => {
+      const first = req.url?.startsWith('/gl/');
+      res.writeHead(200, first ? { link: `<${origin}/elsewhere?page=2>; rel="next"` } : {});
+      res.end('[]');
+    });
+    const baseUrl = `${forge.baseUrl}/gl`;
+    await gitlab.getRepoTree(forgeEnv(baseUrl), `${baseUrl}/team/repo`, 'main');
+    expect(forge.requests.map((r) => r.url.split('?')[0])).toEqual([
+      `/gl/api/v4/projects/${TEAM_ID}/repository/tree`,
+      '/elsewhere',
+    ]);
+  });
+
+  it('does not carry the token through a redirect off baseUrl’s origin', async () => {
+    const target = await startForge(gitlabAnswers());
+    const forge = await startForge((req, res) => {
+      res.writeHead(302, { location: `${target.baseUrl}${req.url}` });
+      res.end();
+    });
+    const read = gitlab.readFile(forgeEnv(forge.baseUrl), projectAt(forge), 'a.md', 'main');
+    await read.catch(() => undefined);
+    expect(target.requests.map((r) => r.authorization)).toEqual([undefined]);
+  });
+
+  it('remembers default branches apart for the same project under two baseUrls', async () => {
+    const alpha = await startForge(gitlabAnswers('', 'alpha'));
+    const beta = await startForge(gitlabAnswers('', 'beta'));
+    const read = async (f: Forge) => {
+      const r = await gitlab.readFile(forgeEnv(f.baseUrl), projectAt(f), 'a.md');
+      return r.kind === 'found' ? r.content : r.kind;
+    };
+    expect([await read(alpha), await read(beta)]).toEqual(['from alpha', 'from beta']);
+  });
+
+  it('serves nothing from GITLAB_HOSTS when baseUrl is set: a listed host is refused before any request', async () => {
+    vi.stubEnv('GITLAB_HOSTS', 'code.example.com');
+    const calls = stubFetch([]);
+    const e = forgeEnv('https://forge.example.org');
+    const err = await failure(gitlab.readFile(e, 'https://code.example.com/t/r', 'a', 'main'));
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'not-allowed',
+      requests: 0,
+    });
+  });
+
+  it('treats an empty baseUrl as unset, serving gitlab.com', async () => {
+    const urls = stubRecording();
+    await gitlab.readFile(forgeEnv(''), REPO, 'a', 'main');
+    const prefix = 'https://gitlab.com/api/v4/';
+    expect(urls[0].slice(0, prefix.length)).toBe(prefix);
+  });
+});
+
+describe('gitlab adapter — baseUrl, judged before any request', () => {
+  const PROJECT = 'https://forge.example.org/t/r';
+
+  it.each([
+    {
+      label: 'https on any host',
+      base: 'https://forge.example.org',
+      url: PROJECT,
+      prefix: 'https://forge.example.org/api/v4/',
+    },
+    {
+      label: 'http on localhost with a port',
+      base: 'http://localhost:8929',
+      url: 'http://localhost:8929/t/r',
+      prefix: 'http://localhost:8929/api/v4/',
+    },
+    {
+      label: 'http on 127.0.0.1',
+      base: 'http://127.0.0.1:8929',
+      url: 'http://127.0.0.1:8929/t/r',
+      prefix: 'http://127.0.0.1:8929/api/v4/',
+    },
+    {
+      label: 'http on [::1]',
+      base: 'http://[::1]:8929',
+      url: 'http://[::1]:8929/t/r',
+      prefix: 'http://[::1]:8929/api/v4/',
+    },
+    {
+      label: 'a trailing slash',
+      base: 'https://forge.example.org/',
+      url: PROJECT,
+      prefix: 'https://forge.example.org/api/v4/',
+    },
+    {
+      label: 'a path below the host',
+      base: 'https://forge.example.org/gl',
+      url: 'https://forge.example.org/gl/t/r',
+      prefix: 'https://forge.example.org/gl/api/v4/',
+    },
+  ])('sends to $prefix when baseUrl is $label', async ({ base, url, prefix }) => {
+    const urls = stubRecording();
+    await gitlab.readFile(forgeEnv(base), url, 'a', 'main');
+    expect(urls[0].slice(0, prefix.length)).toBe(prefix);
+  });
+
+  it.each([
+    { label: 'does not parse', base: 'forge.example.org' },
+    { label: 'has a user part', base: 'https://user:pw@forge.example.org' },
+    { label: 'has a password only', base: 'https://:pw@forge.example.org' },
+    { label: 'has a query', base: 'https://forge.example.org?x=1' },
+    { label: 'has a bare ?', base: 'https://forge.example.org/gl?' },
+    { label: 'has a fragment', base: 'https://forge.example.org#a' },
+  ])('refuses a baseUrl that $label as invalid-input, before any request', async ({ base }) => {
+    const calls = stubFetch([]);
+    const err = await failure(gitlab.readFile(forgeEnv(base), PROJECT, 'a', 'main'));
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'invalid-input',
+      requests: 0,
+    });
+  });
+
+  it.each([
+    { label: 'is ftp:', base: 'ftp://forge.example.org' },
+    { label: 'is file:', base: 'file:///srv/git' },
+    { label: 'is http to example.com', base: 'http://example.com' },
+    { label: 'is http to localhost.example', base: 'http://localhost.example' },
+    { label: 'is http to 127.0.0.2', base: 'http://127.0.0.2' },
+  ])('refuses a baseUrl that $label as not-allowed, before any request', async ({ base }) => {
+    const calls = stubFetch([]);
+    const err = await failure(gitlab.readFile(forgeEnv(base), PROJECT, 'a', 'main'));
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'not-allowed',
+      requests: 0,
+    });
+  });
+
+  it.each([
+    { label: 'on another host', url: 'https://other.example.org/gl/t/r' },
+    { label: 'on another port', url: 'https://forge.example.org:8443/gl/t/r' },
+    { label: 'on another scheme', url: 'http://forge.example.org/gl/t/r' },
+    { label: 'outside baseUrl’s path', url: 'https://forge.example.org/other/t/r' },
+    {
+      label: 'sharing only a prefix of baseUrl’s path',
+      url: 'https://forge.example.org/glx/t/r',
+    },
+    { label: 'on gitlab.com with baseUrl elsewhere', url: 'https://gitlab.com/t/r' },
+  ])('refuses as not-allowed, before any request, a project URL $label', async ({ url }) => {
+    const calls = stubFetch([]);
+    const e = forgeEnv('https://forge.example.org/gl');
+    const err = await failure(gitlab.readFile(e, url, 'a', 'main'));
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'not-allowed',
+      requests: 0,
+    });
+  });
+
+  it.each([
+    {
+      label: 'empty files and an ftp: baseUrl',
+      kind: 'invalid-input',
+      call: () => gitlab.commitFiles(forgeEnv('ftp://x.example'), PROJECT, 'b', [], 'm'),
+    },
+    {
+      label: 'an ftp: baseUrl and a project URL that does not parse',
+      kind: 'not-allowed',
+      call: () => gitlab.readFile(forgeEnv('ftp://x.example'), 'not a url', 'a', 'main'),
+    },
+    {
+      label: 'a baseUrl with a user part and a project URL off it',
+      kind: 'invalid-input',
+      call: () =>
+        gitlab.readFile(forgeEnv('https://u@forge.example.org'), 'https://o.example/t/r', 'a', 'm'),
+    },
+    {
+      label: 'a project URL that does not parse, under a valid baseUrl',
+      kind: 'invalid-input',
+      call: () => gitlab.readFile(forgeEnv('https://forge.example.org'), 'not a url', 'a', 'main'),
+    },
+    {
+      label: 'a project URL off baseUrl that names no project',
+      kind: 'not-allowed',
+      call: () =>
+        gitlab.readFile(forgeEnv('https://forge.example.org'), 'https://o.example/solo', 'a', 'm'),
+    },
+  ])('checks in order with baseUrl set: $label gives $kind', async ({ kind, call }) => {
+    stubFetch([]);
+    expect((await failure(call())).kind).toBe(kind);
+  });
+
+  const S = 'sentinel-secret';
+
+  it.each([
+    { label: 'a baseUrl with a user part', base: `https://${S}@forge.example.org`, url: PROJECT },
+    { label: 'a baseUrl that does not parse', base: `not a url ${S}`, url: PROJECT },
+    { label: 'a project URL under no baseUrl', base: '', url: `https://${S}.evil.example/t/r` },
+    { label: 'a project URL that does not parse', base: '', url: `${S} nope` },
+    {
+      label: 'a project URL not under baseUrl',
+      base: 'https://forge.example.org',
+      url: `https://${S}@other.example.org/t/r`,
+    },
+    {
+      label: 'a project URL naming no project, without baseUrl',
+      base: '',
+      url: `https://gitlab.com/${S}`,
+    },
+    {
+      label: 'a project URL naming no project, with baseUrl',
+      base: 'https://forge.example.org',
+      url: `https://forge.example.org/${S}`,
+    },
+  ])(
+    'keeps a sentinel out of the message and cause when $label is refused',
+    async ({ base, url }) => {
+      stubFetch([]);
+      const err = await failure(gitlab.readFile(forgeEnv(base), url, 'a', 'main'));
+      expect({
+        inMessage: err.message.includes(S),
+        inCause: inspect(err.cause, { depth: null }).includes(S),
+      }).toEqual({ inMessage: false, inCause: false });
+    }
+  );
+
+  it.each([
+    {
+      label: 'a baseUrl that does not parse',
+      base: 'not a url',
+      url: PROJECT,
+      remedy: 'give the address as copied from the browser',
+    },
+    {
+      label: 'a baseUrl with a user part',
+      base: 'https://u:p@forge.example.org',
+      url: PROJECT,
+      remedy: 'the token goes in env.token',
+    },
+    {
+      label: 'a baseUrl with a query',
+      base: 'https://forge.example.org/?a=1',
+      url: PROJECT,
+      remedy: 'remove it',
+    },
+    {
+      label: 'a project URL not under baseUrl',
+      base: 'https://forge.example.org',
+      url: 'https://other.example.org/t/r',
+      remedy: 'use a project URL under baseUrl, or set baseUrl to the forge it is on',
+    },
+  ])('names the remedy when $label is refused', async ({ base, url, remedy }) => {
+    stubFetch([]);
+    const err = await failure(gitlab.readFile(forgeEnv(base), url, 'a', 'main'));
+    expect(err.message).toContain(remedy);
   });
 });
 

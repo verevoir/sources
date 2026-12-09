@@ -104,16 +104,45 @@ await commitFiles(
 const mrUrl = await openPullRequest(env, project, 'feature/notes', 'main', 'Add notes', 'Body.');
 ```
 
-**Hosts, and why they are an allowlist.** The API base is derived from the
-project URL's own origin, so every host the adapter talks to is sent the token.
-It therefore serves **gitlab.com plus exactly the hosts listed in
-`GITLAB_HOSTS`** (comma-separated, for self-hosted instances), **HTTPS only**,
-with no "looks like GitLab" matching — a `gitlab.*` pattern would hand the token
-to `gitlab.com.evil.io`. The adapter enforces this itself (a URL off the list is
-refused before any request), and `isGitlabUrl(url)` exposes the same check for
-routing. Every request, pagination links included, is pinned to that origin,
-and the token travels as `Authorization: Bearer`, which fetch strips on a
-cross-origin redirect.
+**Where the adapter sends: `baseUrl`, or an allowlist.** Every host the adapter
+talks to is sent the token, so it sends only where the rule below allows; it
+enforces that itself (a project URL off the rule is refused before any request),
+and `isGitlabUrl(url, env)` exposes the same check for routing (where the adapter
+may send, not whether the URL names a project). Every request,
+pagination links included, is pinned to the API base's origin, and the token
+travels as `Authorization: Bearer`, which fetch strips on a cross-origin
+redirect.
+
+- **With `env.baseUrl` set** — the forge's own address as copied from the
+  browser (`https://gitlab.example.com`, `http://127.0.0.1:8929`, optionally with
+  a path where the forge is served below its host; a trailing `/` is ignored;
+  `''` is unset). It is `https` on any host, or `http` on exactly `localhost`,
+  `127.0.0.1` or `[::1]` (any port), because a token sent to this machine
+  crosses no network and to any other host over `http` would travel in clear. A
+  user part, query or fragment is refused rather than stripped, so a credential
+  pasted into an address is reported, not sent. The API base is
+  `<baseUrl>/api/v4`, requests are pinned to `baseUrl`'s origin as said above,
+  and `GITLAB_HOSTS` is not
+  read (nor is `gitlab.com` served unless it is the `baseUrl`). A project URL is
+  served only where it lies under `baseUrl` — same scheme, host and port, its
+  path below `baseUrl`'s path — and the rest of its path names the project as
+  above: with `baseUrl` `https://example.com/gl`, `https://example.com/gl/team/app.git`
+  is project `team/app`. `baseUrl` is the caller's own and is trusted to be the
+  forge it means: the token goes wherever it points. A forge on this machine
+  where nothing listens is `unreachable`. `isGitlabUrl(url, env)` throws, with
+  the error the adapter would give, for a `baseUrl` it refuses. No refusal's
+  message repeats the `baseUrl` or the project URL.
+- **Without it** — **gitlab.com plus exactly the hosts listed in
+  `GITLAB_HOSTS`** (comma-separated, for self-hosted instances), **HTTPS only**,
+  even to this machine (the variable is the whole process's, so a loopback entry
+  would serve every caller), with no "looks like GitLab" matching — a
+  `gitlab.*` pattern would hand the token to `gitlab.com.evil.io`. The API base
+  is the project URL's own origin.
+
+The GitHub adapter does not read an address from its caller: given an env with
+`baseUrl` set, every GitHub function refuses `not-allowed` before any request,
+since ignoring it would send a token meant for another forge to
+`api.github.com`. The `fs` and `notion` adapters ignore `baseUrl`.
 
 **GitLab specifics.** `isFresh` is a `HEAD` reading `X-Gitlab-Blob-Id` (no
 content download). `ensureFork` adopts an existing fork only if GitLab records
@@ -245,28 +274,29 @@ blob sha, untouched.
 Adapter failures are `SourceApiError`. Decide on `kind` (a `SourceFailureKind`)
 and `retryable`, never on `message`. `retryable` is fixed by the kind.
 
-| `kind`            | Retry may help | GitLab gives it when                                                                                                           | GitHub gives it when                                            |
-| ----------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `unreachable`     | yes            | no answer came (refused connection, unresolved name, reset), or the reply broke off                                            | the same                                                        |
-| `timed-out`       | yes            | a request passed the adapter's time limit, or a fork import was not finished within its wait                                   | never: it has no time-out of its own                            |
-| `rate-limited`    | yes            | a 429 remains after the adapter's own retries                                                                                  | a 429, or a 403 with `x-ratelimit-remaining: 0` / `retry-after` |
-| `unavailable`     | yes            | a 5xx                                                                                                                          | a 5xx                                                           |
-| `refused`         | no             | a 401 or 403                                                                                                                   | a 401, or a 403 that is not `rate-limited`                      |
-| `not-found`       | no             | a 404, or an empty listing of a directory below the root                                                                       | a 404                                                           |
-| `rejected`        | no             | any other status that is not 2xx, or a fork import reported failed                                                             | any other status that is not 2xx                                |
-| `malformed-reply` | no             | a 2xx body that is not JSON, is `null`, lacks a needed field or list; a pagination link that is not a URL or leaves the origin | a 2xx body that is not JSON, is `null` or lacks a needed field  |
-| `wrong-type`      | no             | never                                                                                                                          | a directory or non-file read as a file, a file listed           |
-| `too-large`       | no             | a directory listing passed its page cap or time budget (list a narrower prefix)                                                | never                                                           |
-| `invalid-input`   | no             | a project URL that does not parse or names no project, or an empty `files`                                                     | a repo URL that does not parse, or an empty `files`             |
-| `not-allowed`     | no             | a project URL that is not `https` or not on the host list                                                                      | never                                                           |
-| `other`           | no             | never                                                                                                                          | never                                                           |
+| `kind`            | Retry may help | GitLab gives it when                                                                                                                              | GitHub gives it when                                            |
+| ----------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `unreachable`     | yes            | no answer came (refused connection, unresolved name, reset), or the reply broke off                                                               | the same                                                        |
+| `timed-out`       | yes            | a request passed the adapter's time limit, or a fork import was not finished within its wait                                                      | never: it has no time-out of its own                            |
+| `rate-limited`    | yes            | a 429 remains after the adapter's own retries                                                                                                     | a 429, or a 403 with `x-ratelimit-remaining: 0` / `retry-after` |
+| `unavailable`     | yes            | a 5xx                                                                                                                                             | a 5xx                                                           |
+| `refused`         | no             | a 401 or 403                                                                                                                                      | a 401, or a 403 that is not `rate-limited`                      |
+| `not-found`       | no             | a 404, or an empty listing of a directory below the root                                                                                          | a 404                                                           |
+| `rejected`        | no             | any other status that is not 2xx, or a fork import reported failed                                                                                | any other status that is not 2xx                                |
+| `malformed-reply` | no             | a 2xx body that is not JSON, is `null`, lacks a needed field or list; a pagination link that is not a URL or leaves the origin                    | a 2xx body that is not JSON, is `null` or lacks a needed field  |
+| `wrong-type`      | no             | never                                                                                                                                             | a directory or non-file read as a file, a file listed           |
+| `too-large`       | no             | a directory listing passed its page cap or time budget (list a narrower prefix)                                                                   | never                                                           |
+| `invalid-input`   | no             | a project URL that does not parse or names no project, an empty `files`, or a `baseUrl` that does not parse or has a user part, query or fragment | a repo URL that does not parse, or an empty `files`             |
+| `not-allowed`     | no             | a project URL off the rule under [Canonical usage — GitLab](#canonical-usage--gitlab), or a `baseUrl` that is not `https` / loopback `http`       | `env.baseUrl` set                                               |
+| `other`           | no             | never                                                                                                                                             | never                                                           |
 
 Failures of the `fs` and `notion` adapters are `other`, as is any
 `SourceApiError` built without a kind.
 
 When one call has several things wrong, an empty `files` is reported first, then
-the URL (GitLab: does not parse, then not allowed, then names no project), then
-whatever the request meets.
+the URL (GitLab: the `baseUrl` if set, then a project URL that does not parse,
+then not allowed, then names no project; GitHub: a URL that does not parse, then
+`env.baseUrl`), then whatever the request meets.
 
 **What else the error carries.** These are for a log, not for a decision, and
 `detail` and `cause` are untrusted text.
@@ -277,8 +307,9 @@ whatever the request meets.
 - `detail` — the forge's body cut to 300 characters, on a status that is not 2xx.
   GitHub's 404 has none.
 - `cause` — the platform's own error, where it threw: no answer, a request past
-  its time, a body that broke off or is not JSON, a GitLab URL or pagination link
-  that does not parse.
+  its time, a body that broke off or is not JSON, a GitLab pagination link that
+  does not parse. A project URL or `baseUrl` that does not parse keeps no `cause`,
+  because the platform's error would carry the address.
 
 **`not-found`** is the "ref / path doesn't exist" signal: fall back to a
 default-branch read or other recovery on it. A GitLab request without a token

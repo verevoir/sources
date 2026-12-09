@@ -71,9 +71,12 @@ describe('slugify', () => {
 
 // Mock the Notion SDK at module level. Tests can swap in fresh
 // stub implementations per test via the returned mock helpers.
+const clientOptions = vi.hoisted(() => [] as unknown[]);
+
 vi.mock('@notionhq/client', async () => {
   const actual = await vi.importActual<typeof import('@notionhq/client')>('@notionhq/client');
-  function MockClient(this: unknown, _options: unknown) {
+  function MockClient(this: unknown, options: unknown) {
+    clientOptions.push(options);
     // Returning a non-undefined object from a constructor makes
     // `new MockClient(...)` evaluate to that object — letting each
     // test swap in fresh stub method spies via the shared
@@ -157,6 +160,17 @@ describe('readFile', () => {
     expect(result.kind).toBe('found');
     expect(result.sha).toBe('2026-05-24T12:00:00.000Z');
     expect(result.content).toBe('Hello world\n\nSecond paragraph\n');
+  });
+
+  it('ignores a baseUrl in the env: the client is built with the token alone', async () => {
+    clientStub.pages.retrieve.mockResolvedValue(fullPage(ROOT_ID, '2026-05-24T12:00:00.000Z'));
+    clientStub.pages.retrieveMarkdown.mockResolvedValue({ markdown: 'x' });
+    clientOptions.length = 0;
+
+    const { readFile } = await import('../../src/notion/index.js');
+    await readFile({ ...ENV, baseUrl: 'https://forge.example.org' }, ROOT_URL, '');
+
+    expect(clientOptions).toEqual([{ auth: 'ntn_test_token' }]);
   });
 
   it('treats a 404 on the body endpoint as an empty body (page still exists)', async () => {
