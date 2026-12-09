@@ -31,6 +31,7 @@ function scriptFetch(
     status: number;
     body?: unknown;
     text?: string;
+    headers?: Record<string, string>;
   }>
 ) {
   let i = 0;
@@ -53,7 +54,7 @@ function scriptFetch(
       throw new Error(`scriptFetch[${i - 1}]: url ${url} does not match ${script.matchPath}`);
     }
     const responseBody = script.text ?? (script.body ? JSON.stringify(script.body) : '');
-    return new Response(responseBody, { status: script.status });
+    return new Response(responseBody, { status: script.status, headers: script.headers });
   }) as unknown as typeof fetch;
 }
 
@@ -628,6 +629,298 @@ describe('getRepoTree resolves the ref the same way its neighbours do', () => {
   });
 });
 
+describe('github adapter — failure kinds', () => {
+  type Scripts = Parameters<typeof scriptFetch>[0];
+
+  /** The error a call rejects with; a call that succeeds fails the test. */
+  const failure = (p: Promise<unknown>) =>
+    p.then(
+      () => {
+        throw new Error('expected a failure');
+      },
+      (e: unknown) => e as SourceApiError
+    );
+
+  const stubThrow = (error: unknown) => {
+    globalThis.fetch = vi.fn(async () => {
+      throw error;
+    }) as unknown as typeof fetch;
+  };
+
+  const stubReply = (reply: () => Response) => {
+    globalThis.fetch = vi.fn(async () => reply()) as unknown as typeof fetch;
+  };
+
+  const read = (e: SourceEnv = env) => readFile(e, 'o/r', 'a');
+  const ONE_FILE = [{ path: 'a.txt', content: 'A' }];
+  const commit = () => commitFiles(env, 'o/r', 'main', ONE_FILE, 'm');
+
+  it.each<[number, string, string, boolean, Record<string, string>]>([
+    [401, '', 'refused', false, {}],
+    [403, '', 'refused', false, {}],
+    [403, ' with x-ratelimit-remaining: 5', 'refused', false, { 'x-ratelimit-remaining': '5' }],
+    [403, ' with x-ratelimit-remaining: 0', 'rate-limited', true, { 'x-ratelimit-remaining': '0' }],
+    [403, ' with retry-after', 'rate-limited', true, { 'retry-after': '60' }],
+    [409, '', 'rejected', false, {}],
+    [422, '', 'rejected', false, {}],
+    [429, '', 'rate-limited', true, {}],
+    [500, '', 'unavailable', true, {}],
+    [503, ' with retry-after', 'unavailable', true, { 'retry-after': '60' }],
+  ])(
+    'maps HTTP %i%s to %s, retryable: %s, keeping status and the body as detail',
+    async (status, _with, kind, retryable, headers) => {
+      scriptFetch([{ status, headers, text: 'boom' }]);
+      const err = await failure(read());
+      expect(err).toMatchObject({ kind, retryable, status, detail: 'boom' });
+    }
+  );
+
+  it('maps HTTP 404 to not-found, not retryable, with no detail', async () => {
+    scriptFetch([{ status: 404, text: 'boom' }]);
+    const err = await failure(read());
+    expect({
+      kind: err.kind,
+      retryable: err.retryable,
+      status: err.status,
+      detail: err.detail,
+    }).toEqual({ kind: 'not-found', retryable: false, status: 404, detail: undefined });
+  });
+
+  it('cuts the body kept as detail to 300 characters', async () => {
+    scriptFetch([{ status: 422, text: 'y'.repeat(400) }]);
+    const err = await failure(read());
+    expect(err.detail).toBe('y'.repeat(300));
+  });
+
+  it('reports a request with no answer as unreachable and retryable, with the platform error as cause', async () => {
+    const refused = new TypeError('fetch failed');
+    stubThrow(refused);
+    const err = await failure(read());
+    expect({ kind: err.kind, retryable: err.retryable, keptCause: err.cause === refused }).toEqual({
+      kind: 'unreachable',
+      retryable: true,
+      keptCause: true,
+    });
+  });
+
+  it("keeps the platform error's text out of the message", async () => {
+    stubThrow(new TypeError('fetch failed'));
+    const err = await failure(read());
+    expect(err.message).not.toContain('fetch failed');
+  });
+
+  it('gives unreachable, keeping status, when the body breaks off', async () => {
+    stubReply(
+      () =>
+        new Response(new ReadableStream({ start: (c) => c.error(new TypeError('terminated')) }), {
+          status: 200,
+        })
+    );
+    const err = await failure(read());
+    expect(err).toMatchObject({ kind: 'unreachable', status: 200 });
+  });
+
+  it('gives malformed-reply for a 2xx body that is not JSON, keeping status, no detail, the parse error as cause', async () => {
+    scriptFetch([{ status: 200, text: '<html>' }]);
+    const err = await failure(read());
+    expect({
+      kind: err.kind,
+      status: err.status,
+      detail: err.detail,
+      cause: (err.cause as Error).name,
+    }).toEqual({ kind: 'malformed-reply', status: 200, detail: undefined, cause: 'SyntaxError' });
+  });
+
+  it('keeps the body that is not JSON out of the message', async () => {
+    scriptFetch([{ status: 200, text: '<html>' }]);
+    const err = await failure(read());
+    expect(err.message).not.toContain('<html>');
+  });
+
+  const ok = (body: unknown) => ({ status: 200, body });
+  const ref = ok({ object: { sha: 'tip' } });
+  const baseCommit = ok({ tree: { sha: 'basetree' } });
+
+  it.each<[string, Scripts, () => Promise<unknown>]>([
+    ['any reply (a null body)', [{ status: 200, text: 'null' }], () => read()],
+    [
+      'the branch reply of getRepoTree',
+      [ok({ commit: {} })],
+      () => getRepoTree(env, 'o/r', 'main'),
+    ],
+    [
+      'the default ref of ensureBranch',
+      [{ status: 404 }, ok({ default_branch: 'main' }), ok({ object: {} })],
+      () => ensureBranch(env, 'o/r', 'feat'),
+    ],
+    ['the fork reply', [ok({})], () => ensureFork(env, 'o/r')],
+    ['the PR reply', [ok({})], () => openPullRequest(env, 'o/r', 'h', 'main', 'T', 'B')],
+    ['the branch tip of commitFiles', [ref, ok({ object: {} })], commit],
+    ['the tip commit of commitFiles', [ref, ref, ok({})], commit],
+    ['the blob reply of commitFiles', [ref, ref, baseCommit, ok({})], commit],
+    ['the tree reply of commitFiles', [ref, ref, baseCommit, ok({ sha: 'blob' }), ok({})], commit],
+    [
+      'the commit reply of commitFiles',
+      [ref, ref, baseCommit, ok({ sha: 'blob' }), ok({ sha: 'tree' }), ok({})],
+      commit,
+    ],
+  ])('gives malformed-reply when %s lacks what it needs', async (_reply, scripts, call) => {
+    scriptFetch(scripts);
+    const err = await failure(call());
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'malformed-reply',
+      requests: scripts.length,
+    });
+  });
+
+  it.each<[string, Scripts, () => Promise<unknown>]>([
+    ['readFile meets a directory', [ok([])], () => read()],
+    ['readFile meets a submodule', [ok({ type: 'submodule' })], () => read()],
+    ['readFile meets a reply with no type', [ok({})], () => read()],
+    ['isFresh meets a directory', [ok([])], () => isFresh(env, 'o/r', 'src', 'v')],
+    ['isFresh meets a submodule', [ok({ type: 'submodule' })], () => isFresh(env, 'o/r', 'm', 'v')],
+    ['listFiles meets a file', [ok({ type: 'file' })], () => listFiles(env, 'o/r', 'a')],
+  ])('gives wrong-type when %s', async (_case, scripts, call) => {
+    scriptFetch(scripts);
+    const err = await failure(call());
+    expect(err.kind).toBe('wrong-type');
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['the URL does not parse', () => readFile(env, 'not a url at all', 'a')],
+    ['files is empty', () => commitFiles(env, 'o/r', 'main', [], 'm')],
+  ])('refuses as invalid-input, before any request, when %s', async (_case, call) => {
+    scriptFetch([]);
+    const err = await failure(call());
+    expect({ kind: err.kind, requests: calls.length }).toEqual({
+      kind: 'invalid-input',
+      requests: 0,
+    });
+  });
+
+  it.each<[string, () => void, RegExp]>([
+    [
+      'no answer comes',
+      () => stubThrow(new TypeError('fetch failed')),
+      /check the network, then retry/,
+    ],
+    [
+      'the reply is not JSON',
+      () => scriptFetch([{ status: 200, text: '<html>' }]),
+      /check no proxy is answering/,
+    ],
+    ['GitHub rate-limits', () => scriptFetch([{ status: 429 }]), /wait before trying again/],
+  ])('names what to do in the message when %s', async (_case, arrange, remedy) => {
+    arrange();
+    const err = await failure(read());
+    expect(err.message).toMatch(remedy);
+  });
+
+  /** A value only GitHub's replies hold. */
+  const FORGE = 'forge-sentinel';
+  const forgeDefault = ok({ default_branch: FORGE });
+  const forgeTip = ok({ object: { sha: FORGE } });
+
+  it.each<[string, string, Scripts, () => Promise<unknown>]>([
+    ['readFile meets a non-file', 'wrong-type', [ok({ type: FORGE })], () => read()],
+    [
+      'isFresh meets a non-file',
+      'wrong-type',
+      [ok({ type: FORGE })],
+      () => isFresh(env, 'o/r', 'a', 'v'),
+    ],
+    [
+      'the default branch cannot be fetched',
+      'unavailable',
+      [forgeDefault, { status: 500 }],
+      () => getRepoTree(env, 'o/r'),
+    ],
+    [
+      'the default branch has no tree SHA',
+      'malformed-reply',
+      [forgeDefault, ok({ commit: {} })],
+      () => getRepoTree(env, 'o/r'),
+    ],
+    [
+      'the tree cannot be fetched',
+      'unavailable',
+      [ok({ commit: { commit: { tree: { sha: FORGE } } } }), { status: 500 }],
+      () => getRepoTree(env, 'o/r', 'main'),
+    ],
+    [
+      'the default ref cannot be fetched',
+      'unavailable',
+      [{ status: 404 }, forgeDefault, { status: 500 }],
+      () => ensureBranch(env, 'o/r', 'feat'),
+    ],
+    [
+      'the default ref has no SHA',
+      'malformed-reply',
+      [{ status: 404 }, forgeDefault, ok({ object: {} })],
+      () => ensureBranch(env, 'o/r', 'feat'),
+    ],
+    ['the tip commit cannot be fetched', 'unavailable', [ref, forgeTip, { status: 500 }], commit],
+    ['the tip commit has no tree', 'malformed-reply', [ref, forgeTip, ok({})], commit],
+  ])("keeps GitHub's text out of the message when %s", async (_case, kind, scripts, call) => {
+    scriptFetch(scripts);
+    const err = await failure(call());
+    expect({ kind: err.kind, carried: err.message.includes(FORGE) }).toEqual({
+      kind,
+      carried: false,
+    });
+  });
+
+  it.each<[string, (e: SourceEnv) => Promise<unknown>]>([
+    [
+      'a status is refused',
+      (e) => {
+        scriptFetch([{ status: 403, text: 'no' }]);
+        return read(e);
+      },
+    ],
+    [
+      'a path is not found',
+      (e) => {
+        scriptFetch([{ status: 404 }]);
+        return read(e);
+      },
+    ],
+    [
+      'no answer comes',
+      (e) => {
+        stubThrow(new TypeError('fetch failed'));
+        return read(e);
+      },
+    ],
+    [
+      'the reply is not JSON',
+      (e) => {
+        scriptFetch([{ status: 200, text: '<html>' }]);
+        return read(e);
+      },
+    ],
+    [
+      'the reply lacks a field',
+      (e) => {
+        scriptFetch([ok({})]);
+        return ensureFork(e, 'o/r');
+      },
+    ],
+    [
+      'the path is of the wrong type',
+      (e) => {
+        scriptFetch([ok([])]);
+        return read(e);
+      },
+    ],
+    ['the URL does not parse', (e) => readFile(e, 'not a url at all', 'a')],
+    ['files is empty', (e) => commitFiles(e, 'o/r', 'main', [], 'm')],
+  ])('keeps the token out of message, detail and cause when %s', async (_case, call) => {
+    const err = await failure(call({ token: 'SENTINEL-TOKEN', forkOrg: 'verevoir' }));
+    expect([err.message, err.detail, String(err.cause)].join('\n')).not.toContain('SENTINEL-TOKEN');
+  });
+});
+
 // fetchContentsMeta (the metadata-only GET behind isFresh and writeFile's
 // prior-sha lookup) has its own directory/type guards, identical in shape to
 // readFile's -- but reached through a different caller here, never readFile.
@@ -639,10 +932,10 @@ describe('isFresh — fetchContentsMeta guards (reached through isFresh, not rea
     );
   });
 
-  it('throws, naming the type, when it resolves to a non-file type (e.g. a submodule)', async () => {
+  it('throws, naming the path, when it resolves to a non-file type (e.g. a submodule)', async () => {
     scriptFetch([{ status: 200, body: { type: 'submodule', sha: 'sub-sha' } }]);
     await expect(isFresh(env, 'foo/bar', 'vendor/lib', 'whatever', 'main')).rejects.toThrow(
-      /vendor\/lib is type=submodule, not a file/
+      /vendor\/lib is not a file/
     );
   });
 });
@@ -659,14 +952,14 @@ describe('writeFile — fetchContentsMeta guards (reached through writeFile, not
     expect(calls).toHaveLength(2); // confirms the PUT (a 3rd call) never happened
   });
 
-  it('throws, naming the type, when the target resolves to a non-file type, and never issues the PUT', async () => {
+  it('throws, naming the path, when the target resolves to a non-file type, and never issues the PUT', async () => {
     scriptFetch([
       { status: 200, body: { object: { sha: 'x' } } },
       { status: 200, body: { type: 'submodule', sha: 'sub-sha' } },
     ]);
     await expect(
       writeFile(env, 'foo/bar', 'vendor/lib', 'new content', 'aigency/TP-5', 'msg')
-    ).rejects.toThrow(/vendor\/lib is type=submodule, not a file/);
+    ).rejects.toThrow(/vendor\/lib is not a file/);
     expect(calls).toHaveLength(2);
   });
 });

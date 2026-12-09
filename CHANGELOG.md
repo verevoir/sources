@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **A GitHub or GitLab failure now says what kind it is and whether a retry may help.** `SourceApiError` gains `kind`, of the newly exported type `SourceFailureKind`, and `retryable`, fixed by the kind; its constructor takes an optional fourth argument `{ kind, cause }`. The kinds are `unreachable`, `timed-out`, `rate-limited` and `unavailable` (retryable), and `refused`, `not-found`, `rejected`, `malformed-reply`, `wrong-type`, `too-large`, `invalid-input`, `not-allowed` and `other` (not retryable); `fs` and `notion` failures are `other`. When each is given is under "Errors" in the README. `retryable` does not mean a write is safe to replay.
+
+  **Breaking (1):** a GitHub or GitLab failure with no answer now comes as a `SourceApiError` of kind `unreachable` or `timed-out`, with the platform's error as its `cause`, where it came as the platform's error itself (a GitLab time-out was already a `SourceApiError`). A reply body that is not JSON likewise comes as kind `malformed-reply`, with the parse error as its `cause`.
+
+  **Breaking (2):** a GitLab project URL that does not parse now fails with "Cannot parse GitLab project URL", not the host-list message. No request is made for it.
+
+  **Migration:** catch `SourceApiError` and read `kind`, not the words of `message`.
+
 ## 0.11.0 — 2026-10-18
 
 - **Breaking: `ReadFileResult` is now a discriminated union — `{kind:'found', content, sha}` or `{kind:'binary', mediaType, size, bytes}` — rather than always `{content, sha}`.** The `fs` and `github` adapters previously decoded every file as UTF-8 unconditionally: a PNG came back as `content`, its invalid byte sequences silently replaced by U+FFFD — garbled, with no signal anything had gone wrong. `readFile` now classifies the raw bytes first (never from a file extension or declared content-type) and returns `'binary'` — carrying `mediaType`, `size` and the raw `bytes` — for anything that is not text, instead of a lossy decode.

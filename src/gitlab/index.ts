@@ -22,9 +22,12 @@
 // public projects read anonymously — and a refusal then names GITLAB_TOKEN. One
 // GITLAB_TOKEN serves every routed host, so a process whose projects span
 // instances sends each the same token; give such projects separate configs.
+//
+// Failures are `SourceApiError` with a `kind`; README "## Errors" lists them.
 
 import {
   SourceApiError,
+  type SourceFailureKind,
   type SourceAdapter,
   type SourceEnv,
   type ReadFileResult,
@@ -41,7 +44,9 @@ const MAX_TREE_PAGES = 500;
 const TREE_WALK_BUDGET_MS = 120_000;
 /** Per-request ceiling, so a hung connection cannot stall a tool call. */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** How long `ensureFork` waits for GitLab's asynchronous fork import. */
+/** How long `ensureFork` waits for GitLab's asynchronous fork import. Past it
+ * the failure is retryable: `ensureFork` run again adopts the same fork (its
+ * 409 / 400 path) and waits again. */
 const FORK_READY_TIMEOUT_MS = 60_000;
 const FORK_POLL_INTERVAL_MS = 1_000;
 /** 429 handling: retries, and the ceiling on any one wait. */
@@ -78,32 +83,49 @@ export function isGitlabUrl(url: string): boolean {
  * Accepts nested groups (`https://gitlab.com/group/sub/project`), a `.git`
  * suffix, a trailing slash, and a `/-/…` UI suffix (`/-/tree/main`). Legacy UI
  * paths without the `/-/` separator are indistinguishable from nested groups
- * and are not stripped — pass the project URL itself. */
+ * and are not stripped — pass the project URL itself. Throws `SourceApiError`
+ * of kind `invalid-input` for a string that is not a URL or names no
+ * `<namespace>/<project>`. It does not check the host: see `isGitlabUrl`. */
 export function parseGitlabProjectUrl(input: string): { apiBase: string; projectPath: string } {
-  let u: URL;
-  try {
-    u = new URL(input.trim());
-  } catch {
-    throw new SourceApiError(`Cannot parse GitLab project URL: ${input}`);
-  }
+  const u = toUrl(input);
   const projectPath = u.pathname
     .split('/-/')[0]
     .replace(/\.git$/, '')
     .replace(/^\/+|\/+$/g, '');
   if (!projectPath.includes('/')) {
     throw new SourceApiError(
-      `Cannot parse GitLab project URL (need <namespace>/<project>): ${input}`
+      `Cannot parse GitLab project URL (need <namespace>/<project>): ${input}`,
+      undefined,
+      undefined,
+      { kind: 'invalid-input' }
     );
   }
   const host = u.hostname.toLowerCase() === 'www.gitlab.com' ? 'gitlab.com' : u.host;
   return { apiBase: `${u.protocol}//${host}/api/v4`, projectPath };
 }
 
+function toUrl(input: string): URL {
+  try {
+    return new URL(input.trim());
+  } catch (err) {
+    throw new SourceApiError(`Cannot parse GitLab project URL: ${input}`, undefined, undefined, {
+      kind: 'invalid-input',
+      cause: err,
+    });
+  }
+}
+
 function project(url: string): { apiBase: string; projectPath: string; id: string } {
+  // Ahead of the host check so an unparseable URL is not reported as a refused
+  // host. It sends nothing, so the token still goes only to a checked host.
+  toUrl(url);
   if (!isGitlabUrl(url)) {
     throw new SourceApiError(
       `Not a GitLab URL this adapter will send credentials to: ${url} — ` +
-        'https on gitlab.com or a host listed in GITLAB_HOSTS'
+        'https on gitlab.com or a host listed in GITLAB_HOSTS',
+      undefined,
+      undefined,
+      { kind: 'not-allowed' }
     );
   }
   const p = parseGitlabProjectUrl(url);
@@ -131,26 +153,77 @@ function retryDelay(res: Response, attempt: number): number {
   return Math.min(wait + Math.random() * 250, RATE_LIMIT_MAX_WAIT_MS);
 }
 
+function malformed(message: string, status?: number, cause?: unknown): SourceApiError {
+  return new SourceApiError(message, status, undefined, { kind: 'malformed-reply', cause });
+}
+
+/** The platform threw: before any reply, or (with `status`) while its body was
+ * being read. The platform's text stays in `cause`. */
+function transportError(what: string, err: unknown, status?: number): SourceApiError {
+  if ((err as Error)?.name === 'TimeoutError') {
+    return new SourceApiError(
+      `${what}: timed out after ${REQUEST_TIMEOUT_MS}ms`,
+      status,
+      undefined,
+      { kind: 'timed-out', cause: err }
+    );
+  }
+  return new SourceApiError(
+    `${what}: no ${status ? 'complete ' : ''}answer from GitLab — ` +
+      'check the host is reachable, then retry',
+    status,
+    undefined,
+    { kind: 'unreachable', cause: err }
+  );
+}
+
+/** The kind of a reply that is not 2xx. A 429 arrives here only once
+ * `glCall`'s own retries are spent. */
+function glStatusKind(status: number): SourceFailureKind {
+  if (status === 401 || status === 403) return 'refused';
+  if (status === 404) return 'not-found';
+  if (status === 429) return 'rate-limited';
+  return status >= 500 ? 'unavailable' : 'rejected';
+}
+
+/** A list endpoint's reply, which must be a list. */
+function listReply<T>(data: T[], what: string): T[] {
+  if (!Array.isArray(data)) throw malformed(`${what}: reply is not a list`);
+  return data;
+}
+
 /** Internal: one place for headers + error mapping. `path` is relative to
  * `apiBase`, or an absolute URL (a pagination link) that must share its
- * origin — the token is never sent anywhere else. Returns the parsed body and
- * the raw response (for pagination / header-only reads). */
+ * origin — the token is never sent anywhere else. `shown` names the request in
+ * a failure's message: pass it when `path` holds text from a GitLab reply, which
+ * no message carries. Returns the parsed body and the raw response (for
+ * pagination / header-only reads). */
 async function glCall<T>(
   env: SourceEnv,
   apiBase: string,
   method: string,
   path: string,
-  body?: unknown
+  body?: unknown,
+  shown?: string
 ): Promise<{ data: T; res: Response }> {
-  const url = /^https?:\/\//i.test(path) ? path : `${apiBase}${path}`;
-  if (new URL(url).origin !== new URL(apiBase).origin) {
-    throw new SourceApiError(`Refusing cross-origin GitLab request to ${new URL(url).origin}`);
+  const isLink = /^https?:\/\//i.test(path);
+  const url = isLink ? path : `${apiBase}${path}`;
+  let origin: string;
+  try {
+    origin = new URL(url).origin;
+  } catch (err) {
+    throw malformed('Refusing a GitLab pagination link that is not a URL', undefined, err);
+  }
+  if (origin !== new URL(apiBase).origin) {
+    throw malformed('Refusing a cross-origin GitLab pagination link');
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (env.token) headers.Authorization = `Bearer ${env.token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
-  const where = url.slice(apiBase.length) || url;
+  // A pagination link is GitLab's own text, and a query can hold the default
+  // branch GitLab named, so a message carries neither.
+  const where = shown ?? (isLink ? '(next page)' : path.split('?')[0]);
   for (let attempt = 0; ; attempt++) {
     try {
       res = await fetch(url, {
@@ -160,10 +233,7 @@ async function glCall<T>(
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (err) {
-      if ((err as Error)?.name === 'TimeoutError') {
-        throw new SourceApiError(`${method} ${where}: timed out after ${REQUEST_TIMEOUT_MS}ms`);
-      }
-      throw err;
+      throw transportError(`${method} ${where}`, err);
     }
     if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) break;
     await new Promise((r) => setTimeout(r, retryDelay(res, attempt)));
@@ -176,15 +246,32 @@ async function glCall<T>(
       !env.token && (res.status === 401 || res.status === 403 || res.status === 404)
         ? ' (no GITLAB_TOKEN set — private projects and all writes need one)'
         : '';
-    if (res.status === 404) throw new SourceApiError(`not_found${hint}`, 404, detail.slice(0, 300));
+    const kind = glStatusKind(res.status);
+    const wait =
+      kind === 'rate-limited' ? ' — rate-limited after retries; wait before trying again' : '';
     throw new SourceApiError(
-      `${method} ${where}: ${res.status}${hint}`,
+      res.status === 404 ? `not_found${hint}` : `${method} ${where}: ${res.status}${hint}${wait}`,
       res.status,
-      detail.slice(0, 300)
+      detail.slice(0, 300),
+      { kind }
     );
   }
   if (res.status === 204 || method === 'HEAD') return { data: undefined as T, res };
-  return { data: (await res.json()) as T, res };
+  const notData = 'check the URL points at GitLab and no proxy is answering';
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch (err) {
+    // Only a SyntaxError says the body arrived and was not JSON.
+    if ((err as Error)?.name !== 'SyntaxError') {
+      throw transportError(`${method} ${where}`, err, res.status);
+    }
+    throw malformed(`${method} ${where}: reply is not JSON — ${notData}`, res.status, err);
+  }
+  if (data === null) {
+    throw malformed(`${method} ${where}: reply holds no data — ${notData}`, res.status);
+  }
+  return { data: data as T, res };
 }
 
 /** The `rel="next"` target of a Link header, if any. */
@@ -218,7 +305,7 @@ async function glPages<T>(
       'GET',
       next
     );
-    items.push(...data);
+    items.push(...listReply(data, `GET ${first}`));
     next = nextLink(res);
   }
   return { items, truncated: false };
@@ -303,7 +390,9 @@ function walkTree(
 
 /** GET /projects/:id/repository/tree?path=… — one directory's entries. GitLab
  * may answer a file path with an empty list rather than an error, so an empty
- * non-root listing is surfaced as not-a-directory to match the contract. */
+ * non-root listing is surfaced as not-a-directory (kind `not-found`, status
+ * 404) to match the contract. A directory past the page cap or the time budget
+ * is `too-large`. */
 export async function listFiles(
   env: SourceEnv,
   repoUrl: string,
@@ -313,10 +402,17 @@ export async function listFiles(
   const dir = prefix.replace(/^\/+|\/+$/g, '');
   const { items, truncated } = await walkTree(env, repoUrl, dir, false, ref);
   if (truncated) {
-    throw new SourceApiError(`${dir || '/'} has too many entries to list in one call`);
+    throw new SourceApiError(
+      `${dir || '/'} has too many entries to list in one call — narrow the prefix`,
+      undefined,
+      undefined,
+      { kind: 'too-large' }
+    );
   }
   if (items.length === 0 && dir) {
-    throw new SourceApiError(`${dir} is not a directory (or is empty / missing)`, 404);
+    throw new SourceApiError(`${dir} is not a directory (or is empty / missing)`, 404, undefined, {
+      kind: 'not-found',
+    });
   }
   return items.map((e) => ({
     name: e.name,
@@ -421,7 +517,8 @@ async function mapBounded<T, R>(items: T[], limit: number, fn: (t: T) => Promise
 /** POST /projects/:id/repository/commits — every file in ONE commit. GitLab's
  * commits API applies all actions or none, so this is atomic like GitHub's
  * Git Data path. Each file is a `create` or `update` by whether it already
- * exists on the branch (probed with bounded concurrency). */
+ * exists on the branch (probed with bounded concurrency). An empty `files` is
+ * `invalid-input`, checked before the URL. */
 export async function commitFiles(
   env: SourceEnv,
   repoUrl: string,
@@ -430,7 +527,9 @@ export async function commitFiles(
   commitMessage: string
 ): Promise<void> {
   if (files.length === 0) {
-    throw new SourceApiError('commitFiles: files array must not be empty');
+    throw new SourceApiError('commitFiles: files array must not be empty', undefined, undefined, {
+      kind: 'invalid-input',
+    });
   }
   const { apiBase, id } = project(repoUrl);
   await ensureBranch(env, repoUrl, branch);
@@ -485,7 +584,9 @@ async function findFork(
       env,
       apiBase,
       'GET',
-      `/projects/${encodeURIComponent(`${ns}/${upstream.path}`)}`
+      `/projects/${encodeURIComponent(`${ns}/${upstream.path}`)}`,
+      undefined,
+      '/projects/(fork path)'
     );
     if (data.forked_from_project?.id === upstream.id) return data;
   } catch (err) {
@@ -504,7 +605,8 @@ async function findFork(
  * owner's personal namespace when it is empty. Idempotent: an existing fork of
  * the upstream in that namespace is returned. Waits for GitLab's asynchronous
  * fork import to finish, so the returned working URL is immediately writable.
- * Returns the fork's web URL. */
+ * Returns the fork's web URL. An import GitLab reports failed is `rejected`;
+ * one not finished within the wait is `timed-out`. */
 export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<string> {
   const { apiBase, id } = project(upstreamUrl);
   let fork: GlProject;
@@ -534,11 +636,21 @@ export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<s
   const deadline = Date.now() + FORK_READY_TIMEOUT_MS;
   while (fork.import_status && fork.import_status !== 'finished' && fork.import_status !== 'none') {
     if (fork.import_status === 'failed') {
-      throw new SourceApiError(`GitLab fork import failed for ${fork.web_url}`);
+      throw new SourceApiError(
+        `GitLab fork import failed for the fork of ${upstreamUrl} — ` +
+          'inspect or delete that fork in GitLab before trying again',
+        undefined,
+        undefined,
+        { kind: 'rejected' }
+      );
     }
     if (Date.now() > deadline) {
       throw new SourceApiError(
-        `GitLab fork import still '${fork.import_status}' for ${fork.web_url}`
+        `GitLab fork import not finished for the fork of ${upstreamUrl} — ` +
+          'run ensureFork again to wait for it',
+        undefined,
+        undefined,
+        { kind: 'timed-out' }
       );
     }
     await new Promise((r) => setTimeout(r, FORK_POLL_INTERVAL_MS));
@@ -551,7 +663,8 @@ export async function ensureFork(env: SourceEnv, upstreamUrl: string): Promise<s
  * same-project MR, or `<fork project path>:<branch>` when the branch lives on a
  * fork on the same instance (git refnames cannot contain `:`, so the last `:`
  * splits it). If an open MR already exists from that source project + branch
- * into `base`, its URL is returned instead. Returns the MR's web URL. */
+ * into `base`, its URL is returned instead. Returns the MR's web URL. A create
+ * reply without one is `malformed-reply`. */
 export async function openPullRequest(
   env: SourceEnv,
   targetUrl: string,
@@ -584,7 +697,7 @@ export async function openPullRequest(
         description: body,
       }
     );
-    if (!data.web_url) throw new SourceApiError('MR-create response missing web_url');
+    if (!data.web_url) throw malformed('MR-create response missing web_url');
     return data.web_url;
   } catch (err) {
     if (!(err instanceof SourceApiError) || err.status !== 409) throw err;
@@ -605,7 +718,9 @@ export async function openPullRequest(
       'GET',
       `/projects/${target.id}/merge_requests?${q}`
     );
-    const mine = open.find((mr) => mr.source_project_id === sourceProjectId);
+    const mine = listReply(open, 'GET merge_requests').find(
+      (mr) => mr.source_project_id === sourceProjectId
+    );
     if (mine?.web_url) return mine.web_url;
     throw err;
   }
