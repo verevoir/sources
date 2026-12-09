@@ -71,8 +71,12 @@ const prUrl = await openPullRequest(
 
 ## Canonical usage — GitLab
 
-Same contract. `repoUrl` is a project URL; nested groups are fine
-(`https://gitlab.com/group/sub/project`), as are `.git` and `/-/…` UI suffixes.
+Same contract. `repoUrl` is a project URL naming the project by its path
+(`https://gitlab.com/group/sub/project`; nested groups are fine) or by its
+numeric id (`https://gitlab.com/278964`); a `.git`, a trailing `/` and a `/-/…`
+UI suffix are stripped. A project part with a `/` is always a path, so `123/456` is the
+project `456` in the namespace `123`. A single segment that is not an id (`0`,
+`007`, `12a`, `-1`, a name) is refused as `invalid-input` before any request.
 
 ```ts
 import { envFromProcessEnv } from '@verevoir/sources';
@@ -100,7 +104,7 @@ await commitFiles(
   'Add notes'
 );
 
-// Same-project MR: head is the branch. From a fork: `<fork project path>:<branch>`.
+// Same-project MR: head is the branch. From a fork: `<fork project path or id>:<branch>`.
 const mrUrl = await openPullRequest(env, project, 'feature/notes', 'main', 'Add notes', 'Body.');
 ```
 
