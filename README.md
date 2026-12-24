@@ -211,6 +211,12 @@ await writeFile(
 );
 ```
 
+**Paths.** A path given to the adapter, or returned by it, is relative to the root
+with `/` between names, on every system. On Windows a given path that holds a `\`
+or a `:` is refused, not converted; on macOS and Linux both are ordinary
+characters in a name. The root is a directory on this machine, in whatever form
+the system takes.
+
 `ensureFork` and `openPullRequest` throw 501 on the FS adapter — there's no local-FS equivalent. The customer manages git operations themselves.
 
 ## Fork-pivot pattern

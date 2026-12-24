@@ -30,12 +30,20 @@
 // SYMLINK CONTAINMENT. Every operation resolves `realpath(root)` and requires
 // the nearest existing ancestor of its target to resolve inside it
 // (`ensureSafePath`); a root that fails to resolve for anything but ENOENT
-// fails closed. `writeFile`, `commitFiles`, `readFile` and `isFresh` open the
-// leaf with O_NOFOLLOW (internal ./nofollow.ts), so every symlink leaf is
-// refused at the syscall. `listFiles` has no O_NOFOLLOW equivalent and uses a
-// check-then-use test (`checkLeafSymlink`); `getRepoTree` skips symlinks.
-// The finding, the policy and the residual races are recorded once, in
-// CHANGELOG.md (0.10.0).
+// fails closed. Inside is judged by `node:path`'s own rules, so on Windows names
+// compare without regard to case; a Windows folder set to tell case apart is
+// not provided for.
+//
+// `writeFile`, `commitFiles`, `readFile` and `isFresh` refuse every symlink
+// leaf (internal ./nofollow.ts). Where the system has O_NOFOLLOW, the open
+// itself refuses it. Where it has none (Windows), the file is looked at and
+// then opened, so a link swapped in between is followed, for reads and writes
+// alike; that takes someone who can already write in the folder.
+//
+// `listFiles` has no O_NOFOLLOW equivalent and uses a check-then-use test
+// (`checkLeafSymlink`); `getRepoTree` skips symlinks. The finding, the policy,
+// and two races (a folder in the path swapped after its check, and `listFiles`'
+// own prefix swapped before the `readdir`) are recorded in CHANGELOG.md (0.10.0).
 //
 // BINARY DETECTION. `readFile` no longer decodes every file as UTF-8
 // unconditionally: it reads the raw bytes and runs them through
@@ -49,7 +57,7 @@
 // special-casing for binary content.
 //
 import { promises as fsPromises } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -92,6 +100,14 @@ function shaOf(content: string | Uint8Array): string {
   return createHash('sha256').update(content).digest('hex').slice(0, 40);
 }
 
+/** Whether `target` is `parent` or lies below it. Asked of `node:path`, not of
+ * the text, so each system's separators, case rules and drives apply, and a
+ * `parent` that is the top of a disk needs no special case. */
+function isInside(parent: string, target: string): boolean {
+  const rel = relative(parent, target);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
 /** Resolve a relative path under `root`, refusing a LEXICAL escape
  * (`..`, an absolute path) and, separately, an escape through a
  * symlinked directory ANYWHERE in the target's ancestry.
@@ -112,6 +128,12 @@ function shaOf(content: string | Uint8Array): string {
  * (`Path escapes the root: …`) — existing callers matching on it
  * keep working. The new symlinked-directory message is distinct.
  *
+ * Under Windows's rules a path holding `\` or `:` is refused before the disk is
+ * looked at, and not converted: `\` would be a second spelling of `/`, and `:`
+ * names a drive or a hidden stream of another file. This does not give each
+ * file a single name: trailing dots and spaces, 8.3 short names and device
+ * names such as `NUL` are not provided for.
+ *
  * Returns the absolute path to operate on and the resolved
  * `realRoot`, which every verb also needs for its own leaf check. */
 async function ensureSafePath(
@@ -119,9 +141,14 @@ async function ensureSafePath(
   relativePath: string,
   verb: string
 ): Promise<{ abs: string; realRoot: string }> {
+  if (sep === '\\' && /[\\:]/.test(relativePath)) {
+    throw new SourceApiError(
+      `${verb}: ${relativePath} holds a '\\' or a ':', which a path may not on Windows — give it relative to the root, with '/' between names`
+    );
+  }
   const rootAbs = resolve(root);
   const abs = resolve(rootAbs, relativePath);
-  if (abs !== rootAbs && !abs.startsWith(rootAbs + '/')) {
+  if (!isInside(rootAbs, abs)) {
     throw new SourceApiError(`Path escapes the root: ${relativePath}`);
   }
 
@@ -142,7 +169,7 @@ async function ensureSafePath(
 
   let probe = dirname(abs);
   for (let guard = 0; guard < 1024 && probe !== rootAbs; guard++) {
-    if (!probe.startsWith(rootAbs + '/')) break;
+    if (!isInside(rootAbs, probe)) break;
     let real: string;
     try {
       real = await fsPromises.realpath(probe);
@@ -162,7 +189,7 @@ async function ensureSafePath(
         `${verb}: ${relativePath} could not be checked (${code ?? String(err)})`
       );
     }
-    if (real !== realRoot && !real.startsWith(realRoot + '/')) {
+    if (!isInside(realRoot, real)) {
       throw new SourceApiError(
         `${verb}: ${relativePath} escapes the root via a symlinked directory`
       );
@@ -175,8 +202,8 @@ async function ensureSafePath(
 
 /** `lstat` the target itself (never followed) and decide what a symlink
  * there means for `verb`. Write mode refuses any symlink leaf with a clear
- * message; the race itself is closed by `writeFileNoFollow` (see the module
- * header). Read mode is used only by `listFiles`, which has no O_NOFOLLOW
+ * message; what meets a link swapped in after this look is in the module
+ * header. Read mode is used only by `listFiles`, which has no O_NOFOLLOW
  * equivalent: an in-root symlinked prefix is allowed, one resolving outside
  * the root (or dangling) is refused. A missing or non-symlink target is a
  * no-op. */
@@ -217,7 +244,7 @@ async function checkLeafSymlink(
       `${verb}: ${relativePath} is a symlink with a broken or unreachable target (${code ?? String(err)})`
     );
   }
-  if (real !== realRoot && !real.startsWith(realRoot + '/')) {
+  if (!isInside(realRoot, real)) {
     throw new SourceApiError(`${verb}: ${relativePath} is a symlink pointing outside the root`);
   }
 }
@@ -297,6 +324,7 @@ export async function listFiles(
     // the other side.
     await checkLeafSymlink(abs, realRoot, prefix, 'listFiles', 'read');
     const items = await fsPromises.readdir(abs, { withFileTypes: true });
+    const listed = relative(root, abs).split(sep).join('/');
     return items.map((item) => ({
       name: item.name,
       type: item.isDirectory()
@@ -304,7 +332,7 @@ export async function listFiles(
         : item.isSymbolicLink()
           ? ('symlink' as const)
           : ('file' as const),
-      path: prefix ? `${prefix}/${item.name}` : item.name,
+      path: listed ? `${listed}/${item.name}` : item.name,
       // FS entries don't have a meaningful per-entry sha at the
       // listing level; downstream callers that need one use
       // `readFile` to get the content sha.
@@ -474,10 +502,10 @@ export function gitDetail(err: unknown): string {
  * stage, and commit. Best-effort locally: on a git failure the written files are
  * left on disk (the error names them; see the SourceAdapter contract). A non-git
  * root just gets the writes. Throws on empty files, an unsafe branch name, or
- * ANY listed path that escapes the root or is itself a symlink (see
- * `ensureSafePath`/`checkLeafSymlink` above) — checked per path, inside the same
- * loop that writes, so an escape on file N still leaves files 1..N-1 written
- * (unchanged from this function's pre-existing best-effort contract). */
+ * ANY listed path that `ensureSafePath` refuses or that is itself a symlink (see
+ * `checkLeafSymlink`) — checked per path, inside the same loop that writes, so a
+ * refusal on file N leaves files 1..N-1 written and no git step run. Calling
+ * again with the path corrected rewrites them with the same content. */
 export async function commitFiles(
   env: SourceEnv,
   root: string,

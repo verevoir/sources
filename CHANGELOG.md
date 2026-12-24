@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.0 — 2026-12-24
+
+- **The fs adapter judges containment by the system's own path rules.** Whether a path is inside the root is asked of `node:path`, not of text with a `/` written into it, so under Windows's rules a path below the root is no longer refused as escaping it. On Windows a caller's path that holds a `\` or a `:` is refused (kind `other`), not converted. Where the system has no `O_NOFOLLOW` flag, as on Windows, `readFile` and `isFresh` look at the file before opening it and refuse a link, as a write already did; a link swapped in between the look and the open is followed, for reads and writes alike.
+
+- **Changed off Windows too (1):** `listFiles` settles its prefix before making paths from it: `./src`, `src/` and `src` all give `src/a.ts`, and `.` gives `a.ts`, where they gave `./src/a.ts`, `src//a.ts`, `src/a.ts` and `./a.ts`. A caller that keyed on the old spellings sees those paths change.
+
+- **Changed off Windows too (2):** a root that is the top of a disk (`/`) now works; every path under it was refused.
+
 ## 0.15.0 — 2026-12-09
 
 - **The GitHub adapter sends to the address its caller gives.** It now reads `SourceEnv.baseUrl`, judged by the same code as GitLab's. With `baseUrl` `https://github.com` or unset, the API is `https://api.github.com`; with any other address, GitHub Enterprise Server or a stand-in on this machine, it is `<baseUrl>/api/v3`, and every request is addressed to that origin; a redirect off it is followed without the token, as `fetch` strips `Authorization` on a cross-origin redirect. A repository is `<baseUrl>/<owner>/<repo>` or `<owner>/<repo>`, read as lying under `baseUrl`; a URL not under it is `not-allowed` before any request, and an `ssh` address is read only where `baseUrl` is `https://github.com` and is `invalid-input` otherwise. `parseGithubRepoUrl(input, baseUrl?)` takes an optional argument and answers as before without it. The refusal of an env with `baseUrl` is gone. Additive; no migration.

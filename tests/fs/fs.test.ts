@@ -302,6 +302,83 @@ describe('isFresh — BOM and binary content', () => {
   });
 });
 
+describe("names that are ordinary under this machine's path rules", () => {
+  const names = ['a\\b.txt', '..\\a.txt', 'a:b.txt', '..foo'];
+
+  it.each(names)('readFile reads a file named %s', async (name) => {
+    await fsPromises.writeFile(join(root, name), 'body', 'utf8');
+
+    await expect(readFile(env, root, name)).resolves.toMatchObject({ content: 'body' });
+  });
+
+  it.each(names)('writeFile writes a file named %s', async (name) => {
+    await writeFile(env, root, name, 'body', 'ignored', 'ignored');
+
+    expect(await fsPromises.readFile(join(root, name), 'utf8')).toBe('body');
+  });
+});
+
+describe('a root at the top of the disk', () => {
+  it("readFile reads a file with '/' as the root", async () => {
+    await fsPromises.writeFile(join(root, 'a.txt'), 'body', 'utf8');
+
+    await expect(readFile(env, '/', join(root, 'a.txt').slice(1))).resolves.toMatchObject({
+      content: 'body',
+    });
+  });
+
+  it("listFiles lists a folder with '/' as the root", async () => {
+    await fsPromises.writeFile(join(root, 'a.txt'), 'body', 'utf8');
+
+    const listed = await listFiles(env, '/', root.slice(1));
+
+    expect(listed.map((e) => e.path)).toEqual([join(root, 'a.txt').slice(1)]);
+  });
+});
+
+describe('the paths listFiles gives', () => {
+  beforeEach(async () => {
+    await fsPromises.writeFile(join(root, 'a.ts'), 'a', 'utf8');
+    await fsPromises.mkdir(join(root, 'src'));
+    await fsPromises.writeFile(join(root, 'src', 'a.ts'), 'a', 'utf8');
+  });
+
+  const pathsUnder = async (prefix: string) =>
+    (await listFiles(env, root, prefix)).map((e) => e.path).sort();
+
+  it.each([
+    ['src', ['src/a.ts']],
+    ['./src', ['src/a.ts']],
+    ['src/', ['src/a.ts']],
+    ['src/../src', ['src/a.ts']],
+    ['.', ['a.ts', 'src']],
+    ['', ['a.ts', 'src']],
+  ])('listFiles(%j) gives %j', async (prefix, expected) => {
+    expect(await pathsUnder(prefix)).toEqual(expected);
+  });
+
+  it('listFiles keeps the name a linked folder was asked for by', async () => {
+    await fsPromises.symlink(join(root, 'src'), join(root, 'linked'), 'dir');
+
+    expect(await pathsUnder('./linked/')).toEqual(['linked/a.ts']);
+  });
+
+  it("listFiles('.') and listFiles('./src') together give the paths getRepoTree gives", async () => {
+    const listed = [...(await pathsUnder('.')), ...(await pathsUnder('./src'))].sort();
+
+    const tree = await getRepoTree(env, root);
+
+    expect(listed).toEqual(tree.entries.map((e) => e.path).sort());
+  });
+
+  it('listFiles refuses .. as leaving the root', async () => {
+    await expect(listFiles(env, root, '..')).rejects.toHaveProperty(
+      'message',
+      'Path escapes the root: ..'
+    );
+  });
+});
+
 describe('not-applicable operations', () => {
   it('ensureBranch is a no-op', async () => {
     await expect(ensureBranch(env, root, 'main')).resolves.toBeUndefined();

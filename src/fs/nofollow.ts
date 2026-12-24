@@ -1,16 +1,16 @@
-// Internal O_NOFOLLOW file primitives for the fs adapter. NOT part of the
-// package's public surface: package.json `exports` maps `./fs` to
-// `./dist/fs/index.js` only, so these are unreachable to consumers. They do no
-// root containment themselves; callers in ./index.ts run `ensureSafePath`
-// first. Tests import them from this file directly.
+// Internal file primitives for the fs adapter, opening with O_NOFOLLOW where the
+// system has it. NOT part of the package's public surface: package.json
+// `exports` maps `./fs` to `./dist/fs/index.js` only, so these are unreachable
+// to consumers. They do no root containment themselves; callers in ./index.ts
+// run `ensureSafePath` first. Tests import them from this file directly.
 
 import { promises as fsPromises, constants as fsConstants } from 'node:fs';
 import { SourceApiError } from '../index.js';
 
-/** Write `content` to `abs` through an `O_NOFOLLOW` open, so the kernel
- * refuses a symlink leaf at open time (`ELOOP`). This is the leaf-race
- * closure for writes described in the module header, including its
- * directory-component residual. Lives in this internal module, NOT the public `./fs` entry point:
+/** Write `content` to `abs`. Where the system has `O_NOFOLLOW`, the kernel
+ * refuses a symlink leaf at open time (`ELOOP`), which closes the leaf race for
+ * writes; where it has none, the caller's own look before this is the only one
+ * (see the header of ./index.ts). Lives in this internal module, NOT the public `./fs` entry point:
  * it does no root containment of its own, so it must only be reached
  * through `writeFile`/`commitFiles` after `ensureSafePath`. */
 export async function writeFileNoFollow(
@@ -43,9 +43,9 @@ export async function writeFileNoFollow(
   }
 }
 
-/** Read `abs` through an `O_NOFOLLOW` open: the read-side twin of
- * `writeFileNoFollow` (see the module header). Every symlink leaf is
- * refused, dangling or not. `ENOENT` is rethrown unwrapped so callers'
+/** Read `abs`, refusing every symlink leaf, dangling or not: at the open where
+ * the system has `O_NOFOLLOW`, else by an `lstat` before it (what that leaves
+ * open is in the header of ./index.ts). `ENOENT` is rethrown unwrapped so callers'
  * not-found mapping keeps working. Internal for the same reason: no
  * containment of its own.
  *
@@ -60,6 +60,10 @@ export async function readFileNoFollow(
 ): Promise<Buffer> {
   let handle: Awaited<ReturnType<typeof fsPromises.open>>;
   try {
+    if (fsConstants.O_NOFOLLOW === undefined && (await fsPromises.lstat(abs)).isSymbolicLink()) {
+      // ELOOP is what the flag would raise, so both refusals share one wording.
+      throw Object.assign(new Error('a link, and no no-follow flag here'), { code: 'ELOOP' });
+    }
     handle = await fsPromises.open(abs, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
