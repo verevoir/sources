@@ -367,6 +367,10 @@ the branch or the pull requests before replaying.
 - Not a sync engine. Each call is independent; no local working tree, no shadow state.
 - Not a language-aware index. Symbol extraction + content cache live in [`@verevoir/context`](https://github.com/verevoir/context) on top.
 
+## Checks
+
+`npm run check-names` fails when two tracked file names differ only by case (`Docs/a.md` and `docs/a.md`), because a folder on macOS or Windows cannot hold both.
+
 ## See also
 
 - [`@verevoir/context`](https://github.com/verevoir/context) — in-process content + symbol cache for LLM context windows.
