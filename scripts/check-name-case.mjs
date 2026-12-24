@@ -13,7 +13,9 @@ const listing = execFileSync('git', ['ls-files', '-z'], {
 
 const groups = namesDifferingOnlyByCase(listing);
 if (groups.length > 0) {
-  process.stderr.write('Tracked names that differ only by case; keep one of each group:\n');
+  process.stderr.write(
+    'Tracked names that differ only by case; rename all but one of each group:\n'
+  );
   for (const names of groups) {
     process.stderr.write(`- ${names.map((name) => JSON.stringify(name)).join(', ')}\n`);
   }
