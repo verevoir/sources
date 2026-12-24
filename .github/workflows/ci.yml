@@ -25,6 +25,7 @@ jobs:
       # dependency tree.  Do not lower the level; resolve the advisory instead.
       - run: npm audit --audit-level=moderate
 
+      - run: npm run check-names
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test

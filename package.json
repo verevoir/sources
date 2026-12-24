@@ -37,6 +37,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "check-names": "node scripts/check-name-case.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "prettier --check .",
