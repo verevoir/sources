@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.1 — 2026-12-30
+
+- **A Notion address may hold its id with dashes.** `parseNotionPageUrl`, and so every `sourceUrl` given to the Notion adapter, now reads a dashed id at `notion.so` or `www.notion.so` as the last part of the address, alone or after a title, where it gave null. Undashed ids are still read more loosely (also on a workspace subdomain and with more path after them), so that no address read before is lost. Every address and id read before gives the same id. Additive; no migration.
+
 ## 0.16.0 — 2026-12-24
 
 - **The fs adapter judges containment by the system's own path rules.** Whether a path is inside the root is asked of `node:path`, not of text with a `/` written into it, so under Windows's rules a path below the root is no longer refused as escaping it. On Windows a caller's path that holds a `\` or a `:` is refused (kind `other`), not converted. Where the system has no `O_NOFOLLOW` flag, as on Windows, `readFile` and `isFresh` look at the file before opening it and refuse a link, as a write already did; a link swapped in between the look and the open is followed, for reads and writes alike.
