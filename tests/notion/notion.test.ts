@@ -47,6 +47,51 @@ describe('parseNotionPageUrl', () => {
     expect(parseNotionPageUrl('not a notion id')).toBeNull();
     expect(parseNotionPageUrl('')).toBeNull();
   });
+
+  it.each([
+    ['alone in an address', `https://notion.so/${DASHED}`],
+    ['after a title', `https://www.notion.so/Reading-list-${DASHED}`],
+    ['with a query', `https://www.notion.so/Reading-list-${DASHED}?pvs=4`],
+    ['with a fragment', `https://www.notion.so/Reading-list-${DASHED}#some-block`],
+    ['with www. and no scheme', `www.notion.so/${DASHED}`],
+    ['written in capitals, returned in lower case', `https://notion.so/${DASHED.toUpperCase()}`],
+    ['after a title whose words look like part of an id', `https://notion.so/Cafe-babe-${DASHED}`],
+    ['after a workspace and a title', `https://www.notion.so/myworkspace/Reading-list-${DASHED}`],
+    ['alone after a workspace', `https://www.notion.so/myworkspace/${DASHED}`],
+    ['with neither www. nor a scheme', `notion.so/${DASHED}`],
+    ['with an http scheme', `http://notion.so/${DASHED}`],
+    ['with a trailing slash', `https://notion.so/${DASHED}/`],
+  ])("gives the page's id for a dashed id %s", (_label, address) => {
+    expect(parseNotionPageUrl(address)).toEqual({ pageId: DASHED });
+  });
+
+  it.each([
+    ['that is too short', `https://notion.so/${DASHED.slice(0, -1)}`],
+    ['that is too long at the end', `https://notion.so/${DASHED}c`],
+    ['that is too long at the start', `https://notion.so/c${DASHED}`],
+    [
+      'with its dashes in the wrong places',
+      'https://notion.so/aabbccd-d1122-3344-5566-7788990aabb0',
+    ],
+    ['on another host', `https://example.com/${DASHED}`],
+    ['on a host that only ends in notion.so', `https://evilnotion.so/${DASHED}`],
+    ["with notion.so/ inside another host's path", `https://example.com/notion.so/${DASHED}`],
+    ['on a workspace subdomain of notion.so', `https://example-workspace.notion.so/${DASHED}`],
+    ['that is not the last part of the address', `https://notion.so/${DASHED}/more`],
+  ])('gives null for a dashed id %s', (_label, address) => {
+    expect(parseNotionPageUrl(address)).toBeNull();
+  });
+
+  it.each([
+    ['on a workspace subdomain', `https://example-workspace.notion.so/Reading-list-${RAW}`],
+    ['with more path after it', `https://www.notion.so/${RAW}/more`],
+    [
+      'followed by a dashed id',
+      `https://www.notion.so/${RAW}/00112233-4455-6677-8899-aabbccddeeff`,
+    ],
+  ])('still gives the same id for an undashed id %s', (_label, address) => {
+    expect(parseNotionPageUrl(address)).toEqual({ pageId: DASHED });
+  });
 });
 
 describe('slugify', () => {
@@ -160,6 +205,16 @@ describe('readFile', () => {
     expect(result.kind).toBe('found');
     expect(result.sha).toBe('2026-05-24T12:00:00.000Z');
     expect(result.content).toBe('Hello world\n\nSecond paragraph\n');
+  });
+
+  it('reads the page that a dashed id in the address names', async () => {
+    clientStub.pages.retrieve.mockResolvedValue(fullPage(ROOT_ID, '2026-05-24T12:00:00.000Z'));
+    clientStub.pages.retrieveMarkdown.mockResolvedValue({ markdown: 'x' });
+
+    const { readFile } = await import('../../src/notion/index.js');
+    await readFile(ENV, `https://www.notion.so/myworkspace/Root-${ROOT_ID}`, '');
+
+    expect(clientStub.pages.retrieve).toHaveBeenCalledWith({ page_id: ROOT_ID });
   });
 
   it('ignores a baseUrl in the env: the client is built with the token alone', async () => {

@@ -20,7 +20,7 @@ Direct in-process consumption (the usage shown below) is for: writing your own M
 - `@verevoir/sources/github` — GitHub REST + Git Data adapter. Uses native `fetch`, no SDK dependency.
 - `@verevoir/sources/gitlab` — GitLab REST v4 adapter (gitlab.com and self-hosted). Native `fetch`, no SDK dependency. `openPullRequest` opens a merge request.
 - `@verevoir/sources/fs` — local filesystem adapter. `repoUrl` is a local directory path. No auth, no API. Reads/lists/walks/writes; fork + PR throw 501 (not applicable to a local filesystem).
-- `@verevoir/sources/notion` — Notion adapter via `@notionhq/client` (optional peer dep). Models a Notion workspace as a documentation tree: pages are files, child pages are subdirectories, content is the page's blocks rendered to Markdown. Ships a minimal Markdown↔blocks converter for round-tripping aigency-generated content; rich Notion features (tables, callouts, etc.) read as best-effort placeholders.
+- `@verevoir/sources/notion` — Notion adapter via `@notionhq/client` (optional peer dep). Models a Notion workspace as a documentation tree: pages are files, child pages are subdirectories, content is the page's blocks rendered to Markdown. A page is named by a `notion.so` address or by an id by itself, and the id may have dashes or not in either. In an address, a dashed id is read only at `notion.so` or `www.notion.so` and only as the last part; an undashed id is also read on a workspace subdomain and with more path after it. Ships a minimal Markdown↔blocks converter for round-tripping aigency-generated content; rich Notion features (tables, callouts, etc.) read as best-effort placeholders.
 
 Future adapters land alongside (`@verevoir/sources/bitbucket`, `@verevoir/sources/s3`) under the same contract.
 

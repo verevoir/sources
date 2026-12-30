@@ -56,15 +56,30 @@ import {
 // without dashes; the API typically returns it dashed. We normalise
 // to dashed form so equality comparisons across calls are reliable.
 const ID_NO_DASH = /^[0-9a-f]{32}$/i;
-const ID_DASHED = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DASHED_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ID_DASHED = new RegExp(`^${DASHED_ID}$`, 'i');
+const ADDRESS_DASHED = new RegExp(
+  String.raw`^(?:https?://)?(?:www\.)?notion\.so/(?:.*[/-])?(${DASHED_ID})$`,
+  'i'
+);
 
 /** Parses a Notion page URL or raw page ID into a normalised
  * dashed-form page ID. Accepts:
  *   - `https://www.notion.so/<workspace-slug>/<page-title>-<id>` (32-hex id in URL)
  *   - `https://www.notion.so/<page-title>-<id>` (no workspace)
  *   - `https://notion.so/<id>` (bare id)
+ *   - `https://www.notion.so/<workspace-slug>/<page-title>-<8-4-4-4-12>`
+ *     (dashed id in URL; workspace and title optional)
+ *   - `https://notion.so/<8-4-4-4-12>` (bare dashed id)
  *   - `<32-hex>` (raw, no dashes)
  *   - `<8-4-4-4-12>` (raw, dashed)
+ * In an address the scheme (`http` or `https`) and `www.` are optional,
+ * and a query, a fragment or one trailing slash is ignored. A dashed id is
+ * read only at `notion.so` or `www.notion.so`, and only as the last part.
+ * An undashed id is also read on a workspace subdomain and with more path
+ * after it. The two differ on purpose: narrowing the undashed form would
+ * lose addresses callers may rely on, and widening the dashed form would
+ * take in hosts nobody has asked for.
  * Returns null on anything unparseable. */
 export function parseNotionPageUrl(input: string): { pageId: string } | null {
   const trimmed = input.trim().replace(/\?.*$/, '').replace(/#.*$/, '').replace(/\/$/, '');
@@ -72,6 +87,8 @@ export function parseNotionPageUrl(input: string): { pageId: string } | null {
   if (ID_NO_DASH.test(trimmed)) return { pageId: dashifyId(trimmed.toLowerCase()) };
   const urlMatch = trimmed.match(/notion\.so\/(?:[^/?#]+\/)?(?:.*-)?([0-9a-f]{32})/i);
   if (urlMatch) return { pageId: dashifyId(urlMatch[1].toLowerCase()) };
+  const dashedMatch = trimmed.match(ADDRESS_DASHED);
+  if (dashedMatch) return { pageId: dashedMatch[1].toLowerCase() };
   return null;
 }
 
